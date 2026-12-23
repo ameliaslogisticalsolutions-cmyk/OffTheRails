@@ -1,0 +1,43 @@
+name: Report a bug
+description: The game froze or crashed, or a train did something it shouldn't.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for helping! Everyone can read this report, so leave out anything private.
+  - type: input
+    id: version
+    attributes:
+      label: Version of the mod
+      description: The launcher's Mods tab shows it.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your Linux system
+      placeholder: Ubuntu 24.04
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did just before, what you expected, and what happened. Did the game freeze, crash or go on?
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where was it?
+      description: The closest station or town.
+  - type: textarea
+    id: mods
+    attributes:
+      label: Your other mods
+      description: Does it also happen without them?
+  - type: textarea
+    id: log
+    attributes:
+      label: OffTheRails.log
+      description: From .pengvin/logs in your mods folder, copied before you started the game again. Drag the file in here.
