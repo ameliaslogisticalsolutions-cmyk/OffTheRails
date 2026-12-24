@@ -1,0 +1,8 @@
+name = "Leonida: Off The Rails"
+version = "0.6.4"
+author = "Amelia"
+description = "Drive the trains of Leonida! Take over a passing train or spawn your own, pick up passengers for pay, uncouple and run around your cars, and explore yards and sidings the game's own trains can't reach. You can even put your car or truck on the rails. Story mode only, for Linux with the PengVIn launcher. Beta. Controls: T drive a train or hand it back, W and S power and brake, Space emergency brake, G whistle, X other cab, U couple or uncouple on foot, I car or truck on or off the rails, E change the next switch, J start a freight run, F12 train menu and all controls. Made with AI assistance."
+library = "OffTheRails.so"
+abi = "1.4"
+requires = ["vise"]
+enabled = false

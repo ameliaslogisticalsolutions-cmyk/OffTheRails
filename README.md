@@ -33,7 +33,7 @@ your own track is kept there.
 ## First drive
 
 Stand next to the front of a train and press **T**. **W** is power, **S** brakes, **Space** is the emergency brake, and **T** again stops
-the train and hands it back. **F12** opens the train menu with all the controls. The full manual is the `README.md` inside the download.
+the train and hands it back. **E** changes the next switch. **F12** opens the train menu with all the controls. The full manual is the `README.md` inside the download.
 
 ## Something went wrong?
 
@@ -44,6 +44,13 @@ because the report asks for it. Everyone can read a report, so don't post the la
 
 The code is in this repository under the [MIT licence](LICENSE): you may use, change and share it, as long as you keep the copyright
 notice with Amelia's name.
+
+To build it on Linux you need a C++17 compiler and a copy of PengVIn's source, for its mod headers, which are not included here:
+
+```sh
+./build.sh path/to/PengVIn        # makes build/OffTheRails
+./tests/run.sh path/to/PengVIn    # needs no game
+```
 
 ## Credits
 
