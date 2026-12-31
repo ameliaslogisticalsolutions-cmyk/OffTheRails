@@ -1,0 +1,49 @@
+# Publie sur GTA6Modding chaque nouvelle version (« release ») de votre mod.
+name: Publier sur GTA6Modding
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  gta6modding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Le fichier ZIP à envoyer. Plusieurs ZIP dans vos versions ? Précisez, par exemple "MonMod*.zip"
+      FICHIER: "*.zip"
+      GH_TOKEN: ${{ github.token }}
+      CLE: ${{ secrets.GTA6MODDING_CLE }}
+      TAG: ${{ github.event.release.tag_name }}
+      NOTES: ${{ github.event.release.body }}
+    steps:
+      - name: Récupérer le fichier de la version
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$FICHIER" --dir mod
+          printf '%s' "$NOTES" > notes.md
+
+      - name: Envoyer à GTA6Modding
+        run: |
+          ZIP=$(ls mod/*.zip | head -n 1)
+          cp "$ZIP" envoi.zip
+          API=https://gta6modding.net/api/mods/publier
+          curl -sS -o reponse.json -w '%{http_code}\n' -A "GTA6Modding-Publication/1.0" -H "Authorization: Bearer $CLE" \
+            --form-string "version=$TAG" --form-string "nom=$(basename "$ZIP")" \
+            -F "notes=<notes.md" -F "fichier=@envoi.zip;type=application/zip" "$API"
+          ID=$(jq -r '.id // empty' reponse.json 2>/dev/null || true)
+          if [ -z "$ID" ]; then
+            echo "::error::$(jq -r '.erreur // "Envoi refusé"' reponse.json 2>/dev/null || echo 'Le site n a pas répondu')"
+            exit 1
+          fi
+          echo "Envoyé. Contrôle antivirus en cours..."
+          for i in $(seq 1 60); do
+            sleep 10
+            curl -sS -o suivi.json -A "GTA6Modding-Publication/1.0" -H "Authorization: Bearer $CLE" "$API/$ID" || continue
+            ETAT=$(jq -r '.etat // empty' suivi.json 2>/dev/null || true)
+            if [ "$ETAT" = publie ]; then echo "Version $TAG en ligne sur GTA6Modding."; exit 0; fi
+            if [ "$ETAT" = refuse ]; then echo "::error::$(jq -r .message suivi.json)"; exit 1; fi
+          done
+          echo "::warning::Le contrôle prend plus de temps que prévu. Regardez votre fiche dans quelques minutes."
