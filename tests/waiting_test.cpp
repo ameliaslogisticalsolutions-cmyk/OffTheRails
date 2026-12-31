@@ -48,6 +48,20 @@ int main() {
     for (int i = 0; i < 5; ++i) y.tick(at(0, -40), true, false);
     CHECK(asked.size() == 1);
 
+    puts("a road crosses the track: the cars stand on one side of it, and not at all where no side is long enough");
+    asked.clear(), alive.clear();
+    std::vector<P> roads{{0, 60, 5}};
+    h.roads = [&](const std::vector<P> &) { return roads; };
+    for (float player : {-40.f, 260.f}) {
+        Waiting z(h); z.know({{1, line(0, 0, 216)}}); asked.clear();
+        for (int i = 0; i < 60; ++i) z.tick(at(0, player), true, false);
+        // The whole train that is made, with its locomotive, reaches some 90 m back from where it is asked for.
+        const bool good = asked.size() == 1 && std::min(asked[0].at.y, asked[0].at.y + (asked[0].way_y > 0 ? -89.f : 89.f)) > 75;
+        printf("  player at %.0f: %zu, at %.0f\n", player, asked.size(), asked.empty() ? 0. : asked[0].at.y); CHECK(player < 0 ? asked.empty() || good : good);
+    }
+    { roads = {{0, 40, 5}, {0, 110, 5}}; Waiting z(h); z.know({{1, line(0, 0, 150)}}); asked.clear(); for (int i = 0; i < 60; ++i) z.tick(at(0, -40), true, false); CHECK(asked.empty()); }
+    h.roads = nullptr;
+
     puts("where the job wants the train to stop");
     refuse = false; asked.clear(), alive.clear();
     Job job(h); StopAt s;

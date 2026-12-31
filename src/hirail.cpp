@@ -7,6 +7,7 @@
 //
 // The addresses are those of game 1.0.2.1.
 #include "parts.hpp"
+#include "placer.hpp"
 
 #include <pengvin_mod.hpp>
 
@@ -846,12 +847,7 @@ std::string far(float metres) {
     return text;
 }
 pengvin_action_id_t rails_key = 0;
-std::string key_name() {
-    uint8_t text[48];
-    const auto &ext = pengvin::host->actions_ext;
-    const size_t len = rails_key ? ext.format_binding(ext.ctx, rails_key, text, sizeof text) : 0;
-    return len && len <= sizeof text ? std::string(reinterpret_cast<const char *>(text), len) : "I";
-}
+std::string key_name() { return depot::key_text(rails_key, "I"); }
 bool keys_are_ours() {
     const auto &in = pengvin::host->input;
     const auto &ext = pengvin::host->input_ext;
@@ -1660,11 +1656,18 @@ void tick(double dt, bool player_ready) {
 }
 
 void attach(const pengvin_host_api_t *host, pengvin_mod_callbacks_t *callbacks, pengvin_config_id_t metric) {
-    callbacks->on_gamepad = [](uintptr_t, uint32_t, bool connected, pengvin_pad_t *pad) -> uint32_t {
-        stick = connected && pad ? pad->left_x : 0;
+    static uint32_t (*earlier)(uintptr_t, uint32_t, bool, pengvin_pad_t *) = nullptr;
+    earlier = callbacks->on_gamepad;  // the train menu's
+    callbacks->on_gamepad = [](uintptr_t user, uint32_t slot, bool connected, pengvin_pad_t *pad) -> uint32_t {
+        const uint32_t taken = earlier ? earlier(user, slot, connected, pad) : 0;
+        static std::atomic<uint32_t> from{0};  // asked for every slot in turn: an empty one says nothing about the stick
+        if (connected && pad)
+            stick = pad->left_x, from = slot;
+        else if (slot == from)
+            stick = 0;
         if (connected && pad && riding)
             pad->left_x = 0;  // the rails steer
-        return 0;
+        return taken;
     };
     metric_id = metric;
     pengvin_action_desc_t action{};
@@ -1673,8 +1676,12 @@ void attach(const pengvin_host_api_t *host, pengvin_mod_callbacks_t *callbacks, 
     action.label = PENGVIN_UTF8_LIT("Go on / off the rails");
     action.description = PENGVIN_UTF8_LIT("In a car or truck next to a track.");
     action.default_key = {'I', 0};
+    action.default_pad = {PENGVIN_PAD_RIGHT_THUMB | PENGVIN_PAD_DPAD_UP};
     action.consume = true;
-    action.callback = [](uintptr_t, pengvin_action_id_t) { ++pressed; };
+    action.callback = [](uintptr_t, pengvin_action_id_t) {
+        if (!placer::on())
+            ++pressed;
+    };
     rails_key = host->actions.register_action(host->actions.ctx, &action);
     const auto &c = host->config;
     reach_id = c.register_float(c.ctx, PENGVIN_UTF8_LIT("hirail_reach"), PENGVIN_UTF8_LIT("Hi-rail: reach (metres)"),

@@ -17,7 +17,9 @@ mkdir -p "$out"
 cp -r "$cd_/mod/." "$out/"
 cd "$cd_/src"
 ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -fvisibility-inlines-hidden -fno-gnu-unique \
-    -Wl,-z,defs -Wl,-z,now -Wl,-z,relro -I"$vise" -I"$sdk/crates/pengvin-mod/include" -I"$sdk/mods/sdk/include" \
-    main.cpp depot.cpp hirail.cpp -o "$out/OffTheRails.so"
+    -Wl,-z,defs -Wl,-z,now -Wl,-z,relro -Wl,--version-script=exports.map -I"$vise" -I"$sdk/crates/pengvin-mod/include" -I"$sdk/mods/sdk/include" \
+    main.cpp depot.cpp hirail.cpp placer.cpp -o "$out/OffTheRails.so"
 strip --strip-debug "$out/OffTheRails.so"
+exports="$(nm -D --defined-only "$out/OffTheRails.so" | awk '{print $3}')"
+[ "$exports" = pengvin_mod_entry ] || { echo "the library should export only pengvin_mod_entry, but has:"; echo "$exports"; exit 1; }
 echo "built $out"

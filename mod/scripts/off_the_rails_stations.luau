@@ -38,6 +38,9 @@ local PER_TICK = 5
 local CHECK_EVERY = 3.0
 local RETRY_EVERY = 20.0
 local TRIES = 5
+local WAY_NAME = "Train route"
+-- The game's blip_modifier_medium_range: the icon stays on the map, but the game draws no marker in the world.
+local MAP_ONLY = 0x9048DBB1
 
 local shown = true
 local sprite: number? = nil
@@ -57,6 +60,13 @@ local dots: { [number]: number } = {}
 local dot_sprite: number? = nil
 local dot_style: number? = nil
 local dot_failed = false
+local dot_told = false
+local collect: { Station } = {} -- the train the player is to collect, and where
+local collect_blips: { [number]: number } = {}
+local collect_at: { [number]: Station } = {} -- what each of these icons shows
+local collect_sprite: number? = nil
+local collect_style: number? = nil
+local collect_failed = false
 
 local function log(text: string)
     pcall(vise.log, "off_the_rails: " .. text)
@@ -88,6 +98,14 @@ local function remove_goal()
     end
 end
 
+local function remove_collect()
+    for i, id in collect_blips do
+        remove_blip(id)
+        collect_blips[i] = nil
+        collect_at[i] = nil
+    end
+end
+
 local function remove_blips()
     for i, id in blips do
         remove_blip(id)
@@ -106,7 +124,16 @@ local function clear()
     remove_blips()
     remove_dots()
     remove_goal()
+    remove_collect()
     local ui: any = vise.gameui
+    if collect_style ~= nil then
+        pcall(ui.map.style_remove, collect_style)
+        collect_style = nil
+    end
+    if collect_sprite ~= nil then
+        pcall(ui.map.sprite_remove, collect_sprite)
+        collect_sprite = nil
+    end
     if style ~= nil then
         pcall(ui.map.style_remove, style)
         style = nil
@@ -154,12 +181,8 @@ local function ready(): boolean
     return true
 end
 
-local function add(station: Station, name: string): number?
-    local id, why = made(vise.native.call, "MAP::BLIP_ADD_FOR_COORDS", "u32,v3->i32", style, station.x, station.y, HEIGHT)
-    if id == nil then
-        log("the game made no icon for " .. station.name .. ": " .. tostring(why))
-        return nil
-    end
+-- Without a name of its own an icon shows the one of the style it is made from, "Safehouse".
+local function set_name(id: number, name: string)
     local key: number? = labels[name]
     if key == nil then
         key = made((vise.gameui :: any).text_key, name)
@@ -170,6 +193,15 @@ local function add(station: Station, name: string): number?
     if key ~= nil then
         pcall(vise.native.call, "MAP::_BLIP_SET_TEXT_BY_HASH", "i32,u32->", id, key)
     end
+end
+
+local function add(station: Station, name: string): number?
+    local id, why = made(vise.native.call, "MAP::BLIP_ADD_FOR_COORDS", "u32,v3->i32", style, station.x, station.y, HEIGHT)
+    if id == nil then
+        log("the game made no icon for " .. station.name .. ": " .. tostring(why))
+        return nil
+    end
+    set_name(id, name)
     return id
 end
 
@@ -192,6 +224,51 @@ local function dots_ready(): boolean
         return false
     end
     return true
+end
+
+-- The train the player is to collect has a yellow icon of its own, or the one of the stations if that does not load.
+local function collect_look(): number?
+    if collect_style == nil and not collect_failed then
+        local ui: any = vise.gameui
+        local why: string?
+        collect_sprite, why = made(ui.map.sprite_add, NAME .. "_collect", { image = "off_the_rails/collect.png", frame = "none" })
+        if collect_sprite ~= nil then
+            collect_style, why = made(ui.map.style_add, NAME .. "_collect", { sprite = collect_sprite, size = 1.0 })
+        end
+        if collect_style == nil then
+            collect_failed = true
+            log("the icon of the train to collect did not load: " .. tostring(why))
+        end
+    end
+    return collect_style or style
+end
+
+-- It moves, so its icon is made anew there, and only then the old one goes.
+local function step_collect()
+    for i, id in collect_blips do
+        if collect[i] == nil then
+            remove_blip(id)
+            collect_blips[i] = nil
+            collect_at[i] = nil
+        end
+    end
+    for i, place in collect do
+        local old = collect_at[i]
+        if collect_blips[i] == nil or old == nil or math.abs(old.x - place.x) + math.abs(old.y - place.y) > 10 then
+            local id, why = made(vise.native.call, "MAP::BLIP_ADD_FOR_COORDS", "u32,v3->i32", collect_look(), place.x, place.y, HEIGHT)
+            if id == nil then
+                log("the game made no icon for the train to collect: " .. tostring(why))
+                collect = {}
+                return
+            end
+            set_name(id, place.name)
+            if collect_blips[i] ~= nil then
+                remove_blip(collect_blips[i])
+            end
+            collect_blips[i] = id
+            collect_at[i] = place
+        end
+    end
 end
 
 -- Dots that the train has passed go, and those that are missing come, a few at a time.
@@ -220,6 +297,12 @@ local function step_way()
                 return
             end
             dots[i] = id
+            set_name(id, WAY_NAME)
+            local ok, hidden = pcall(vise.native.call, "MAP::BLIP_ADD_MODIFIER", "i32,u32->b", id, MAP_ONLY)
+            if not dot_told then
+                dot_told = true
+                log("the way is on the map only: " .. tostring(ok and hidden))
+            end
         end
     end
 end
@@ -244,11 +327,18 @@ local function forget_lost()
             goal_blip = nil
         end
     end
+    for i, id in collect_blips do
+        local ok, x, y, z = pcall(vise.native.call, "MAP::GET_BLIP_COORDS", "i32->v3", id)
+        if ok and x == 0 and y == 0 and z == 0 then
+            collect_blips[i] = nil
+            collect_at[i] = nil
+        end
+    end
 end
 
 local function step(dt: number)
-    if not shown and goal == nil and #way == 0 then
-        if next(blips) ~= nil or next(dots) ~= nil or style ~= nil or dot_style ~= nil then
+    if not shown and goal == nil and #way == 0 and #collect == 0 then
+        if next(blips) ~= nil or next(collect_blips) ~= nil or next(dots) ~= nil or style ~= nil or dot_style ~= nil then
             clear()
         end
         return
@@ -278,6 +368,7 @@ local function step(dt: number)
             return
         end
     end
+    step_collect()
     step_way()
     if not shown then
         return
@@ -349,6 +440,42 @@ local function on_freight(payload: any)
     end
 end
 pcall(vise.events.on, "off_the_rails:freight", on_freight)
+
+-- The train that the player took a timetable for, and where they get it, or none. It comes every two seconds.
+local function on_collect(payload: any)
+    if type(payload) == "table" and payload.payload ~= nil then
+        payload = payload.payload
+    end
+    if type(payload) == "string" then
+        local text = payload
+        local function number(name: string): number?
+            return tonumber(string.match(text, '"' .. name .. '":(%-?[%d%.]+)'))
+        end
+        payload = {
+            show = string.find(text, '"show":true', 1, true) ~= nil,
+            x = number("x"),
+            y = number("y"),
+            place_x = number("place_x"),
+            place_y = number("place_y"),
+            name = string.match(text, '"name":"([^"]*)"'),
+        }
+    end
+    if type(payload) ~= "table" then
+        return
+    end
+    local was = #collect
+    collect = {}
+    if payload.show == true and type(payload.x) == "number" and type(payload.y) == "number" then
+        table.insert(collect, { name = "Your train", x = payload.x, y = payload.y })
+        if type(payload.place_x) == "number" and type(payload.place_y) == "number" then
+            table.insert(collect, { name = tostring(payload.name or "Collect your train here"), x = payload.place_x, y = payload.place_y })
+        end
+    end
+    if was == 0 and #collect > 0 then
+        tries, wait = 0, 0
+    end
+end
+pcall(vise.events.on, "off_the_rails:collect", on_collect)
 
 -- The way of the train that the player drives, or none.
 local function on_way(payload: any)

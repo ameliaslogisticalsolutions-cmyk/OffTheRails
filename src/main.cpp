@@ -9,9 +9,18 @@
 // runs it on a stack the game is not told about, and many game calls then fault (seating, moving,
 // turning or freezing a person). PengVIn recovers the call, but the game stands still from then on.
 #include "freight.h"
+#include "side_job.h"
+#include "handles.hpp"
+#include "job_loco.h"
+#include "duty.hpp"
+#include "duty_freight.hpp"
 #include "waiting_cars.h"
+#include "kept_trains.hpp"
 #include "parts.hpp"
+#include "placer.hpp"
+#include "office.hpp"
 #include "world.hpp"
+#include "florida.hpp"
 
 #include <pengvin_mod.hpp>
 
@@ -38,7 +47,7 @@
 
 namespace {
 
-constexpr const char *version = "0.6.4";  // also in mod.toml
+constexpr const char *version = "0.7.0";  // also in mod.toml
 
 // ---- game calls ---------------------------------------------------------------------------------
 // Hashes for title 1.0.2.1. An entity is two cells, a position is two cells (x|y, z).
@@ -70,6 +79,7 @@ enum : uint64_t {
     DRAW_LIGHT_WITH_RANGE = 0xF206D80B2D261FB3,
     GET_SCREEN_COORD_FROM_WORLD_COORD = 0x3374F13934AF2850,
     GET_FINAL_RENDERED_CAM_COORD = 0x13D4BE90ACAD1FDA,
+    GET_CLOCK_HOURS = 0x3D4E6E6637D30DF7,
     SET_TRAIN_DESTRUCTION_ENABLED = 0x866F7F5FF81D1DE1,
     SET_VEHICLE_ENGINE_HEALTH = 0x74B9AB107423A466,  // 0 to 1
     GET_ENGINE_DAMAGE = 0xC26C7E69CF94CBB1,
@@ -101,6 +111,7 @@ enum : uint64_t {
     SET_LIGHTS_STATE = 0x322DBCF7D628E999,
     GET_TRAIN_CARRIAGE = 0xB3246CD32F04F6C5,
     GET_MODEL_DIMENSIONS = 0x2FAB58182347222A,
+    GET_CLOCK_MINUTES = 0x47DC2440B1E9DDCE,
 };
 
 struct Entity {
@@ -240,6 +251,8 @@ void look_at_crossings() {
                        entities_near = 0xF9ACE1E1A64A83B4, vehicle_of_item = 0xE8C8E64C1A873751, vehicles = 2;
     at_crossings.clear();
     for (const Vec3 &place : watched) {
+        if (!handles::enough())
+            return;
         const bool first = !watch_told;
         watch_told = true;
         if (first)
@@ -287,6 +300,8 @@ void look_for_objects(GateObject &one) {
                        entities_near = 0xF9ACE1E1A64A83B4, object_of_item = 0xAFE31A23E7FECC6D, objects = 3;
     static bool told = false;
     one.done = true;
+    if (!handles::enough())
+        return;
     uint64_t set = 0, count = 0;
     if (!told)
         logf("signals: asking for the objects at a gate");
@@ -318,18 +333,18 @@ void look_for_objects(GateObject &one) {
 }
 
 // Every vehicle around a place. The game's own short lists miss the far end of a train.
-struct Around { Vec3 at; bool wanted = false, done = false; std::vector<Entity> found; } around;
+struct Around { Vec3 at; bool wanted = false, done = false; std::vector<Entity> found; float reach = 150; } around;
 
-void look_around() {
+void look_around(Around &around) {
     constexpr uint64_t create_set = 0xCCDFF9A55E50E9F7, destroy_set = 0xEFAB646D8ED43960, item_at = 0xF05489EDD8A5D1D3,
                        entities_near = 0xF9ACE1E1A64A83B4, vehicle_of_item = 0xE8C8E64C1A873751, vehicles = 2;
     around.wanted = false;
     around.done = true;
     uint64_t set = 0, count = 0;
-    if (!invoke(create_set, {1}, set) || int32_t(set) <= 0)
+    if (!handles::enough() || !invoke(create_set, {1}, set) || int32_t(set) <= 0)
         return;
     set = uint32_t(set);
-    if (!invoke(entities_near, {xy(around.at), pengvin::cell(around.at.z), pengvin::cell(150.f), set, vehicles}, count))
+    if (!invoke(entities_near, {xy(around.at), pengvin::cell(around.at.z), pengvin::cell(around.reach), set, vehicles}, count))
         count = 0;
     for (int i = 0; i < std::min(300, int32_t(count)); ++i) {
         uint64_t item = 0;
@@ -348,54 +363,30 @@ void look_around() {
     invoke(destroy_set, {set}, count);
 }
 
-// Whether something stands between the camera and a lamp. Two are looked at in a tick, in turn.
-struct Sight { uint64_t gate; Vec3 to; bool clear; };
-std::vector<Sight> sights;
-Vec3 sight_from;
-Entity sight_past;  // the vehicle the player is in does not count
-size_t sight_next = 0;
+Around elsewhere;  // for the timetable, which makes trains far from the player
 
-void look_along(Sight &one) {
-    constexpr uint64_t probe = 0x5CE1AA79C886F927, result_of = 0xAEF704E212175383, world_vehicles_objects = 1 | 2 | 16;
-    static bool told = false;
-    const Vec3 d = one.to - sight_from;
-    const float far = length(d);
-    if (far < 2) {
-        one.clear = true;
-        return;
-    }
-    const float keep = (far - .8f) / far;  // the lamp itself is no obstacle
-    const Vec3 to{sight_from.x + d.x * keep, sight_from.y + d.y * keep, sight_from.z + d.z * keep};
-    uint64_t test = 0, state = 0;
-    if (!told)
-        logf("signals: looking whether a lamp is in sight");
-    if (!invoke(probe, {xy(sight_from), pengvin::cell(sight_from.z), xy(to), pengvin::cell(to.z), world_vehicles_objects,
-                        sight_past.a, sight_past.b, 7}, test) || int32_t(test) == 0)
-        return;
-    alignas(16) int32_t hit[4] = {};
-    alignas(16) float at[4] = {}, normal[4] = {};
-    alignas(16) uint64_t what[2] = {};
-    const auto cell = [](void *p) { return reinterpret_cast<uint64_t>(p); };
-    if (invoke(result_of, {uint32_t(test), cell(hit), cell(at), cell(normal), cell(what), 0}, state) && int32_t(state) == 2)
-        one.clear = !(hit[0] & 0xFF);
-    if (!told)
-        logf("signals: it is %s", one.clear ? "in sight" : "hidden");
-    told = true;
-}
-
+#include "sight.hpp"
 #include "signal_look.hpp"
 
 void VISE_CALL tick(void *, double dt) {
+    placer::vise_tick();
     look_for_bridges(dt);
     if (around.wanted)
-        look_around();
+        look_around(around);
+    if (depot::Spot3 at; handles::enough() && depot::look_for_vehicles(at, elsewhere.reach)) {  // one that is handed out is always answered
+        elsewhere.at = {at.x, at.y, at.z}, elsewhere.found.clear();
+        look_around(elsewhere);
+        std::vector<depot::Id> found;
+        for (const Entity &e : elsewhere.found)
+            found.push_back({e.a, e.b});
+        depot::vehicles_seen(found);
+    }
     for (GateObject &one : wanted_objects)
         if (!one.done) {
             look_for_objects(one);
             break;
         }
-    for (int i = 0; i < 2 && !sights.empty(); ++i)
-        look_along(sights[sight_next++ % sights.size()]);
+    sight::step(dt);
     uint64_t result = 0;
     watch_for -= dt;
     if (watch_for <= 0 || watch_off) {
@@ -455,10 +446,14 @@ vise_status_t VISE_CALL start(const vise_host_api_v1 *api, vise_plugin_info_v1 *
     logf("VISE: %s", status == VISE_OK ? "connected" : "refused the mod");
     if (status != VISE_OK)
         host = nullptr;
+    placer::vise_start(host);
     return status;
 }
 
-void VISE_CALL stop(const vise_host_api_v1 *) { host = nullptr; }
+void VISE_CALL stop(const vise_host_api_v1 *) {
+    host = nullptr;
+    placer::vise_start(nullptr);
+}
 
 // The station icons are a script of VISE's; it hears about the setting over the same bus.
 void show_stations(bool on) {
@@ -506,13 +501,16 @@ void say(const std::string &text) {
 }
 
 }  // namespace vise_link
+namespace sight = vise_link::sight;
 
 // ---- settings and keys --------------------------------------------------------------------------
 
 pengvin_config_id_t cfg_top, cfg_power, cfg_brakes, cfg_reach, cfg_metric, cfg_hud;
-pengvin_config_id_t cfg_job, cfg_minute, cfg_fare, cfg_crossings, cfg_stations, cfg_gates, cfg_crowds, cfg_derail, cfg_bells, cfg_flashers, cfg_events, cfg_reverse, cfg_marker, cfg_waiting, cfg_way, cfg_signals, cfg_touch;
+pengvin_config_id_t cfg_job, cfg_minute, cfg_fare, cfg_crossings, cfg_stations, cfg_gates, cfg_crowds, cfg_derail, cfg_bells, cfg_flashers, cfg_events, cfg_reverse, cfg_marker, cfg_waiting, cfg_side_jobs, cfg_way, cfg_signals, cfg_touch, cfg_limits, cfg_dwell, cfg_horn, cfg_rush, cfg_keep;
+pengvin_config_id_t cfg_florida;
+pengvin_config_id_t cfg_career, cfg_unlocks, cfg_xp, cfg_sandbox;
 pengvin_config_id_t cfg_seat, cfg_game_seat, cfg_side, cfg_forward, cfg_height, cfg_turned;
-std::atomic<bool> toggle_pressed{false};
+std::atomic<bool> toggle_pressed{false}, service_pressed{false};
 double frame_time = 0;
 bool player_ready = false;
 void (*sdk_tick)(uintptr_t, uint32_t, double, bool) = nullptr;
@@ -642,11 +640,15 @@ bool add_cars(Entity lead, std::vector<Entity> &cars) {
     return count > 1;
 }
 
+constexpr uint64_t metro_model = 0x0D9CA116D9C1B64A;  // metrotrain2
+
 // Cars people can be inside: traincar2, metromule, metrotrain2.
 bool has_cabin(Entity car) {
     const uint64_t model = model_of(car);
-    return model == 0x2B33B0680B745963 || model == 0xFC6D3606FCE5C4B4 || model == 0x0D9CA116D9C1B64A;
+    return model == 0x2B33B0680B745963 || model == 0xFC6D3606FCE5C4B4 || model == metro_model;
 }
+
+bool is_metro(Entity car) { return model_of(car) == metro_model; }
 
 // The car to sit in: the one found, or the closest of the same train that has a cabin.
 Entity cabin_near(Entity player, Entity lead, Entity car, const std::vector<Entity> &cars) {
@@ -848,6 +850,11 @@ Driver find_driver(Entity player, Entity lead, const std::vector<Entity> &cars) 
             closed.push_back(car);
     }
     const bool stands = speed_of(lead) < .5f;
+    // A metro that a locomotive pulls may still have its own driver. Next to the locomotive, the player wants that one.
+    if (Vec3 at; best.ped && stands && has_cabin(best.car) &&
+                 std::any_of(cars.begin(), cars.end(), [&](const Entity &c) {
+                     return lead_of(c) == lead && !has_cabin(c) && cab_of(c, at) && distance(player, c) < best_distance; }))
+        best = {};
     const std::vector<Place> places = !best.ped && stands ? cabs_of(lead, cars) : std::vector<Place>{};
     const bool two_ends = places.size() > 1;  // then the closest one, whichever was driven before
     if (!best.ped && !two_ends && is_train(last_cab.car) && lead_of(last_cab.car) == lead && distance(player, last_cab.car) < 150) {
@@ -1197,7 +1204,7 @@ struct Seat {
         drop_driver();
     }
 
-    // End: between the game's own seat and the held one, for a cab where one of them looks wrong.
+    // Between the game's own seat and the held one, for a cab where one of them looks wrong.
     void swap() {
         const auto &config = pengvin::host->config;
         if (in_seat) {
@@ -1229,45 +1236,43 @@ struct Seat {
             body = at;
     }
 
-    // Arrows and Page Up / Down move the seat, Home turns it. The settings keep the result.
-    void adjust(float dt) {
-        static bool turning = false, swapping = false;
+    // What was chosen on the page "Your seat" of the train menu. The settings keep the result.
+    void adjust() {
         const auto &in = pengvin::host->input;
         const auto &ext = pengvin::host->input_ext;
         const auto &config = pengvin::host->config;
-        if (!in.window_focused() || ext.focus_held(ext.ctx))
+        if (in.window_focused() && !ext.focus_held(ext.ctx))
+            for (uint8_t key : {PENGVIN_VK_A, PENGVIN_VK_D, PENGVIN_VK_E, PENGVIN_VK_F})
+                ext.block_key(ext.ctx, key);
+        const float ahead = std::cos(facing()) < 0 ? -1.f : 1.f;  // by where the player looks
+        depot::show_seat({!in_seat, flag(cfg_turned), flag(cfg_metric), float(number(cfg_height)), ahead * float(number(cfg_forward)), ahead * float(number(cfg_side))});
+        const depot::SeatAsk ask = depot::seat_asked();
+        if (ask.reset) {
+            for (pengvin_config_id_t id : {cfg_height, cfg_forward, cfg_side})
+                config.set_float(config.ctx, id, 0);
+            config.set_bool(config.ctx, cfg_turned, false);
+        }
+        // The game's own seat cannot be moved, so whoever moves it gets the other one.
+        const bool moves = ask.up || ask.ahead || ask.side || ask.turn;
+        if (ask.swap || (moves && in_seat))
+            swap();
+        if (!taken || !moves || in_seat)
             return;
-        for (uint8_t key : {PENGVIN_VK_A, PENGVIN_VK_D, PENGVIN_VK_E, PENGVIN_VK_F, PENGVIN_VK_UP, PENGVIN_VK_DOWN,
-                            PENGVIN_VK_LEFT, PENGVIN_VK_RIGHT, PENGVIN_VK_PRIOR, PENGVIN_VK_NEXT, PENGVIN_VK_HOME, PENGVIN_VK_END})
-            ext.block_key(ext.ctx, key);
-        const bool swap_key = in.is_key_down(PENGVIN_VK_END);
-        const bool swap_now = swap_key && !swapping;
-        swapping = swap_key;
-        if (swap_now)
-            return swap();
-        if (in_seat)  // the game keeps the player there
-            return;
-        auto axis = [&](uint8_t more, uint8_t less, pengvin_config_id_t id, float rate, float limit) {
-            const int way = int(in.is_key_down(more)) - int(in.is_key_down(less));
-            if (!way || depot::menu_open())  // the menu has the arrows then
-                return;
-            const double next = number(id) + way * rate * dt;
-            config.set_float(config.ctx, id, std::max<double>(-limit, std::min<double>(limit, next)));
+        const auto step = [&](int by, pengvin_config_id_t id, float size, float limit) {
+            if (by)
+                config.set_float(config.ctx, id, std::max<double>(-limit, std::min<double>(limit, number(id) + by * size)));
         };
-        const float ahead = std::cos(facing()) < 0 ? -1.f : 1.f;  // the arrows go by where the player looks
-        axis(PENGVIN_VK_UP, PENGVIN_VK_DOWN, cfg_forward, ahead * 1.5f, 15);
-        axis(PENGVIN_VK_RIGHT, PENGVIN_VK_LEFT, cfg_side, ahead * .5f, 2);
-        axis(PENGVIN_VK_PRIOR, PENGVIN_VK_NEXT, cfg_height, .5f, 3);
-        const bool turn = in.is_key_down(PENGVIN_VK_HOME);
-        if (turn && !turning)
+        step(ask.up, cfg_height, .05f, 3);
+        step(ask.ahead, cfg_forward, ahead * .1f, 15);
+        step(ask.side, cfg_side, ahead * .05f, 2);
+        if (ask.turn)
             config.set_bool(config.ctx, cfg_turned, !flag(cfg_turned));
-        turning = turn;
     }
 
     void keep(float dt) {
         if (!taken)
             return;
-        adjust(dt);
+        adjust();
         if (!taken)
             return;
         if (in_seat) {
@@ -1329,7 +1334,8 @@ struct Seat {
 // place with people waiting beside the train, far enough from the last one.
 
 // The same places as in scripts/off_the_rails_stations.luau.
-enum Size { country, city, large };
+enum Size { country, town, city, large };
+constexpr bool outer(Size s) { return s == country || s == town; }  // outside the city
 struct Station { const char *name; float x, y; Size size = city; };
 constexpr Station stations[] = {
     {"Ambrosia", -2289, 3733, country},
@@ -1343,7 +1349,7 @@ constexpr Station stations[] = {
     {"Manatees Stadium", -1540, 1181, large},
     {"Millport", -754, 6198, country},
     {"Peacock Bay", -1276, -1500},
-    {"Port Gellhorn", -6602, 3591, country},
+    {"Port Gellhorn", -6602, 3591, town},
     {"Shoreline Park", -413, -245},
     {"SND Data Center", -4372, -1902, country},
     {"Tequesta", -913, -1225},
@@ -1359,6 +1365,55 @@ constexpr Station stations[] = {
     {"Waning Sands", 1, 3952, country},
 };
 
+bool speeding = false;  // the train is well over the speed limit
+
+// How the time of day changes who travels. In the morning people go from the towns to the city, in the afternoon back again.
+struct Hours {
+    float morning = 0, afternoon = 0;  // the rush hours, 0 to 1
+    float busy = 1;                    // less at night
+
+    static Hours at(float hour) {
+        const auto hump = [&](float from, float full, float until, float over) {
+            return std::clamp(std::min((hour - from) / (full - from), (over - hour) / (over - until)), 0.f, 1.f);
+        };
+        const float day = hour < 12 ? (hour - 4) / 2 : (24 - hour) / 2;  // from 4 to 6, and from 22 to midnight
+        return {hump(5.5f, 7, 9, 10), hump(15, 16, 18.5f, 20), .3f + .7f * std::clamp(day, 0.f, 1.f)};
+    }
+    static Hours now() {
+        Cells h, m;
+        if (!flag(cfg_rush) || !call(GET_CLOCK_HOURS, {}, h) || !call(GET_CLOCK_MINUTES, {}, m) || int32_t(h[0]) < 0 || int32_t(h[0]) > 23)
+            return {};
+        return at(float(int32_t(h[0])) + float(std::clamp(int32_t(m[0]), 0, 59)) / 60);
+    }
+    // How many wait at a station, for the number that usually does.
+    float crowd(Size s) const { return busy * (outer(s) ? 1 + 1.5f * morning + .2f * afternoon : 1 + .4f * morning + 1.5f * afternoon); }
+    // How many of those who get on there want to go to the city; the others want to go to a town.
+    float to_city(Size s) const { return outer(s) ? .6f + .3f * morning - .15f * afternoon : .7f + .2f * morning - .45f * afternoon; }
+    bool rush(Size s) const { return (outer(s) ? morning : afternoon) > .3f; }
+};
+
+// The stop at a station with a passenger train: it lasts some time, and everyone has to be on board. The job runs it, the cab
+// display and the stop marker show it.
+struct StationStop {
+    bool on = false;      // the train has to wait
+    bool ready = false;   // it may go, and has not yet
+    bool served = false;  // the last one is done, and the train is still close to it
+    float left = 0;       // seconds
+    Vec3 where;           // the middle of its passenger cars
+    // Whether a place for the middle of the passenger cars belongs to the stop that is done. It has another spot for each
+    // direction and track.
+    bool over(Vec3 middle) const { return served && std::hypot(middle.x - where.x, middle.y - where.y) < 60; }
+    bool clearing = false;  // out of service: everyone gets off
+    std::string wait() const { return clearing ? "EVERYONE GETS OFF" : left > 0 ? "BOARDING, " + std::to_string(int(std::ceil(left))) + " S LEFT" : "PASSENGERS ARE GETTING ON"; }
+} station_stop;
+
+// How far the place to stop at is, from the stop marker.
+struct StopNear {
+    bool here = false, couple = false, there = false, past = false;
+    float left = 0;
+    bool station = false;
+} stop_near;
+
 struct Job {
     struct Rider {
         Entity ped, car;
@@ -1369,6 +1424,8 @@ struct Job {
         float since = 0;      // seconds on board
         bool checked = false, held = false;
         int moved = 0;        // seats tried after the first
+        float ridden = 0;     // metres
+        bool to_city = false; // where they want to go, else to a town
         Vec3 car_was;
     };
 
@@ -1435,9 +1492,17 @@ struct Job {
     float travelled = 0, since_stop = 1e9f, still_for = 0;
     int on = 0, off = 0;
     int64_t fares = 0;          // at this stop
+    static constexpr int64_t mark_bonus = 25;  // for a stop right at the marker
+    static constexpr float per_km = .2f;       // of the fare, on top of it, for each kilometre someone has ridden
+    static constexpr float roll = 10;          // metres the train may still move up during a stop
+    bool on_mark = false, coming = false;      // more people were asked for, and are not there yet
+    float crept = 0, gone = 0;                 // metres moved during the stop, and since it was over
     bool open = false, looked = false, told = false, gathered = false;
     size_t room = 10;              // how many are to wait at this stop; more people are made up to that
-    float share = .5f;             // and what part of those on board get off
+    Hours hours;
+    Size size = city;              // of this station
+    bool at_station = false;       // else people beside the track somewhere
+    static constexpr size_t most = 48, most_waiting = 20;  // on board, and made to wait at one station
     float look_in = 0;
     size_t met = 0;                // people looked at, at this stop
     std::vector<Boarding> beside;  // everyone level with a car at this stop, on its platform
@@ -1463,6 +1528,16 @@ struct Job {
     static inline int64_t kept = 0;
     static inline int64_t extra = 0;   // earned by the freight job, not counted in `earned` yet
     static inline bool live = false;   // the player drives
+
+    // Out of service, as the driver chose: everyone gets off at the next station, nobody gets on, and then the train runs
+    // empty to the depot. It goes with the train, also when the player gets off to couple something.
+    static inline bool out = false;
+    static inline bool at_depot = false;           // got there, and was told so
+    static inline std::vector<Entity> out_train;   // the cars it was chosen for
+    static bool runs_empty() { return live && out && riders.empty() && !station_stop.on; }
+    // The depot is the big yard north of the airport, Balsero Railyard. The game's own track goes round it, own track fills it.
+    static bool in_depot(Vec3 at) { return at.x > -2320 && at.x < -2040 && at.y > 480 && at.y < 1010 && at.z > -5 && at.z < 15; }
+    static std::vector<depot::Spot3> depot_places() { return {{-2301.6f, 637.9f, 2.4f}, {-2096.1f, 602.3f, 2.4f}}; }
     static void pay_out(int64_t amount) {
         if (amount <= 0)
             return;
@@ -1496,6 +1571,9 @@ struct Job {
                 if (has_cabin(car))
                     cars.push_back(car);
             }
+        if (out && std::none_of(train.begin(), train.end(), [](Entity e) { return std::find(out_train.begin(), out_train.end(), e) != out_train.end(); }))
+            out = at_depot = false;  // this is another train
+        out_train = train;
         // Those in cars that stand somewhere without their locomotive stay there until it is back.
         std::vector<Rider> all_riders = std::move(riders);
         all_riders.insert(all_riders.end(), waiting_in_cars.begin(), waiting_in_cars.end());
@@ -1698,11 +1776,29 @@ struct Job {
         call(SET_ENTITY_COORDS, {ped.a, ped.b, xy(at), pengvin::cell(at.z - 1), 0, 0, 0, 0, pengvin::cell(-1.f)});
     }
 
-    void let_off(const std::vector<Boarding> &waiting) {
+    void let_off(const std::vector<Boarding> &waiting, bool everyone = false) {
         size_t leaving = 0;
         for (Rider &r : riders)
             leaving += ++r.stops > 0;
-        leaving = size_t(std::ceil(float(leaving) * share));  // those who have been on board longest
+        std::vector<std::pair<Entity, int>> placed;  // how many got off beside each car, when everyone does
+        if (everyone) {
+        } else if (!at_station) {
+            leaving = (leaving + 1) / 2;  // those who have been on board longest
+        } else {
+            // Those who want to go to the city or to a town get off at one of the stations there. Nobody rides around for ever.
+            const float share = size == large ? .5f : size == town ? .6f : size == city ? .35f : .4f;
+            std::vector<Rider> out, stay;
+            const Rider *first = nullptr;
+            for (const Rider &r : riders) {
+                const bool here = r.to_city != outer(size);
+                if (here && !first)
+                    first = &r;
+                (r.stops > 5 || (here && (first == &r || float(pick(1, 100)) <= share * 100)) ? out : stay).push_back(r);
+            }
+            leaving = out.size();
+            out.insert(out.end(), stay.begin(), stay.end());
+            riders = std::move(out);
+        }
         for (size_t i = 0; i < leaving; ++i) {
             Rider &r = riders[i];
             if (!aboard(r)) {
@@ -1720,13 +1816,21 @@ struct Job {
             Vec3 at = spot->at;
             at.x = std::copysign(2.6f, at.x);
             at.y = std::max(-12.f, std::min(12.f, at.y)) + .8f * float(i % 5) - 1.6f;
+            if (everyone) {  // up to a whole train of them: in rows along the car
+                auto by = std::find_if(placed.begin(), placed.end(), [&](const auto &p) { return p.first == spot->car; });
+                if (by == placed.end())
+                    by = placed.insert(by, {spot->car, 0});
+                const int n = by->second++;
+                at.x = std::copysign(2.6f + 1.1f * float(n / 12 % 5), at.x);
+                at.y = 2.f * float(n % 12) - 11;
+            }
             if (r.seated)
                 call(CLEAR_PED_TASKS_IMMEDIATELY, {r.ped.a, r.ped.b, 0, 0});
             let_go(r);
             place(r.ped, spot->car, at);
             give_back(r);
             ++off;
-            fares += int64_t(number(cfg_fare));
+            fares += career::paid(number(cfg_fare) * (1 + per_km * r.ridden / 1000));
         }
         riders.erase(riders.begin(), riders.begin() + long(leaving));
     }
@@ -1768,9 +1872,9 @@ struct Job {
         vise_link::born = vise_link::not_born = 0;
         for (int i = 0; i < people; ++i) {
             const Boarding &by = spots[size_t(i) % spots.size()];
-            const int n = i / int(spots.size());
+            const int turn = i / int(spots.size()), n = turn % 14;  // a second row behind the first
             Vec3 at = by.at;
-            at.x = std::copysign(std::max(3.4f, std::min(9.f, std::fabs(at.x))) + .5f * float(i % 3), at.x);
+            at.x = std::copysign(std::max(3.4f, std::min(9.f, std::fabs(at.x))) + .5f * float(i % 3) + 1.2f * float(turn / 14), at.x);
             at.y += (n % 2 ? 1.4f : -1.4f) * float(n / 2 + 1);
             at.y = std::max(-12.f, std::min(12.f, at.y));
             vise_link::births.push_back({faces()[size_t(pick(0, int(faces().size()) - 1))], to_world(by.car, at),
@@ -1778,15 +1882,131 @@ struct Job {
         }
     }
 
+    // The middle of the passenger cars.
+    Vec3 middle() const {
+        Vec3 sum;
+        for (const Entity &car : cars)
+            sum = sum + coords(car);
+        const float n = float(std::max<size_t>(cars.size(), 1));
+        return {sum.x / n, sum.y / n, sum.z / n};
+    }
+    void begin_stop(const Station &station) {
+        station_stop = {true, false, false, float(number(cfg_dwell)), middle()};
+        on_mark = stop_near.station && stop_near.there;
+        crept = gone = 0;
+        on = off = 0;
+        fares = 0;
+        logf("job: a stop at %s for at least %.0f s%s", station.name, double(station_stop.left), on_mark ? ", right at the marker" : "");
+    }
+    // Time is up and everyone is on board.
+    void finish_stop() {
+        station_stop.on = false;
+        station_stop.ready = station_stop.served = true;
+        gone = 0;
+        const int64_t bonus = on_mark ? career::paid(mark_bonus) : 0;
+        career::served(on_mark, on + off);
+        hand_over_wages();
+        pay(fares + bonus);
+        char line[260];
+        const bool anyone = on || off;
+        int n = anyone ? snprintf(line, sizeof line, "Ready to depart. %d on, %d off. You earned $%lld at this stop", on, off,
+                                  static_cast<long long>(fares + bonus))
+                       : snprintf(line, sizeof line, bonus ? "Ready to depart. You earned $%lld at this stop" : "Ready to depart",
+                                  static_cast<long long>(bonus));
+        if (bonus)
+            n += snprintf(line + n, sizeof line - size_t(n), ", $%lld of it for stopping right at the marker", static_cast<long long>(bonus));
+        n += snprintf(line + n, sizeof line - size_t(n), fares + bonus > 0 ? ". Paid when your shift ends." : ".");
+        if (out)
+            snprintf(line + n, sizeof line - size_t(n), " Now take the empty train to the depot at Balsero Railyard.");
+        logf("job: %s", line);
+        vise_link::say(line);
+        fares = 0;
+    }
+    // Off before that: this stop pays nothing, but coming back to it counts as a new one.
+    void break_stop() {
+        station_stop = {};
+        depart();
+        hand_over_wages();
+        logf("job: left too early, $%lld not paid", static_cast<long long>(fares));
+        fares = 0;
+        since_stop = 1e9f;
+        vise_link::say("You left too early, so this stop pays nothing. Wait until the marker goes away.");
+    }
+
+    // The driver's key, or the row in the train menu.
+    void change_service(bool stopped) {
+        if (out) {
+            out = at_depot = station_stop.clearing = false;
+            if (stopped && !station_stop.on && !station_stop.ready)
+                looked = told = gathered = false;  // it may be at a platform
+            logf("job: back in service");
+            vise_link::say("Back in service. Passengers get on again at the next station.");
+            return;
+        }
+        if (!flag(cfg_job) || cars.empty()) {
+            vise_link::say(cars.empty() ? "This train has no passenger cars, so it is not in service anyway." : "Turn on Paid job in the settings first.");
+            return;
+        }
+        out = true;
+        at_depot = false;
+        logf("job: out of service, %zu on board", riders.size());
+        if (stopped && station_stop.ready && !riders.empty()) {  // it has not left yet, so the doors open once more
+            station_stop.on = true;
+            station_stop.ready = on_mark = false;
+            station_stop.left = 5;
+            crept = 0;
+            on = off = 0;
+            fares = 0;
+        }
+        if (!station_stop.on)
+            vise_link::say(riders.empty() ? "Out of service. Nobody is on board, so you can drive straight to the depot at Balsero Railyard."
+                                          : "Out of service. Everyone gets off at the next station, and nobody gets on.");
+    }
+    // At a station, with a train that is out of service.
+    void clear_train() {
+        coming = false;
+        station_stop.clearing = true;
+        looked = gathered = true;
+        vise_link::births.clear();
+        depart();  // those who were getting on stay behind
+        since_stop = 0;
+        if (riders.empty())
+            return;
+        float metres;
+        const Station &station = closest_station(metres);
+        std::vector<Boarding> spots = people_waiting(true);
+        if (spots.empty())
+            spots = beside;
+        Boarding spot;
+        if (spots.empty()) {
+            if (!empty_platform(station, spot))
+                spot.car = cars.front(), spot.at = {3.4f, 0, inside_of(cars.front()).floor + 1};
+            spots.push_back(spot);
+        }
+        const int before = off;
+        let_off(spots, true);
+        logf("job: out of service, %d got off at %s", off - before, station.name);
+        vise_link::say("This train is out of service. Everyone is getting off.");
+    }
+
     void arrive() {
         float metres;
         const Station &station = closest_station(metres);
         const bool here = metres < 90;
+        coming = false;
+        at_station = here;
+        if (here && !cars.empty() && !station_stop.on && !station_stop.served)
+            begin_stop(station);
+        if (out)  // clear_train() does the rest
+            return;
         std::vector<Boarding> waiting = people_waiting(here);
         if (!gathered) {
             gathered = true;
-            room = !here ? 10 : size_t(station.size == large ? pick(7, 10) : station.size == city ? pick(4, 7) : pick(1, 3));
-            share = !here ? .5f : station.size == large ? .6f : station.size == city ? .5f : .3f;
+            hours = Hours::now();
+            size = here ? station.size : city;
+            const int usual = size == large ? pick(9, 14) : size == city ? pick(6, 10) : size == town ? pick(6, 10) : pick(3, 6);
+            room = !here ? 10 : std::clamp<size_t>(size_t(std::lround(float(usual) * hours.crowd(size))), 1, most_waiting);
+            logf("job: rush hour %.1f in the morning, %.1f in the afternoon, %zu are to wait", double(hours.morning), double(hours.afternoon), room);
             std::vector<Boarding> spots = waiting.empty() ? beside : waiting;
             Boarding spot;
             if (spots.empty() && here && empty_platform(station, spot))
@@ -1797,8 +2017,9 @@ struct Job {
                      station.name, waiting.size(), room, spots[0].at.x, spots[0].at.y, spots[0].at.z, faces().size());
                 gather(int(room - waiting.size()), spots);
                 looked = false;
-                look_in = 3;
-                vise_link::say(std::string(station.name) + ". Passengers are coming to the train.");
+                coming = true;
+                look_in = std::max(3.f, .12f * float(room) + 1.2f);  // they are made one after another
+                vise_link::say(std::string(station.name) + (hours.rush(size) ? ". It is rush hour, and many people" : ". Passengers") + " are coming to the train.");
                 return;
             }
         } else if (vise_link::born + vise_link::not_born > 0) {
@@ -1838,7 +2059,7 @@ struct Job {
         since_stop = 0;
         let_off(waiting.empty() ? beside : waiting);
         for (const Boarding &w : waiting) {
-            if (riders.size() + boarding.size() >= 40)
+            if (riders.size() + boarding.size() >= most)
                 break;
             Boarding b = w;
             b.seat = free_seat(b.car);
@@ -1899,6 +2120,7 @@ struct Job {
         r.car = b.car;
         r.seated = seated;
         r.seat = b.seat;
+        r.to_city = float(pick(1, 100)) <= 100 * hours.to_city(size);
         // Along the aisle, for one who stands.
         const float spread = float(riders.size() % 9) * 2 - 8;
         r.at = {riders.size() % 2 ? .35f : -.35f, spread, inside_of(b.car).floor + 1};
@@ -1906,7 +2128,7 @@ struct Job {
         call(SET_ENTITY_AS_MISSION_ENTITY, {r.ped.a, r.ped.b, 1, 1});
         riders.push_back(r);
         ++on;
-        fares += int64_t(number(cfg_fare));
+        fares += career::paid(number(cfg_fare));
     }
 
     void depart() {
@@ -1928,10 +2150,12 @@ struct Job {
         settle();
     }
     void settle() {
+        if (station_stop.on)  // paid when that is over
+            return;
         hand_over_wages();
         pay(fares);
         char line[128];
-        snprintf(line, sizeof line, "%d on, %d off. You earned $%lld at this stop, paid when you get out.", on, off,
+        snprintf(line, sizeof line, "%d on, %d off. You earned $%lld at this stop. Paid when your shift ends.", on, off,
                  static_cast<long long>(fares));
         logf("job: %s", line);
         vise_link::say(line);
@@ -1943,22 +2167,55 @@ struct Job {
         if (!flag(cfg_job))
             return;
         if (!stopped) {
+            const float moved = std::fabs(speed) * dt;
+            for (Rider &r : riders)
+                r.ridden += moved;
+            station_stop.ready = false;
+            if (station_stop.served && (gone += moved) > 250)
+                station_stop.served = false;
+            // Up to the marker, say. The clock stands, and nobody gets on meanwhile.
+            if (station_stop.on && (crept += moved) < roll) {
+                travelled += moved;
+                return;
+            }
+            if (station_stop.on)
+                break_stop();
             depart();
             looked = told = gathered = false;
             vise_link::births.clear();
             still_for = look_in = 0;
-            if (std::fabs(speed) > 1)
-                wages += number(cfg_minute) / 60 * dt;
+            if (std::fabs(speed) > 1 && !speeding)
+                wages += number(cfg_minute) / 60 * dt * career::raise();
             travelled += std::fabs(speed) * dt;
             since_stop += std::fabs(speed) * dt;
             return;
         }
         still_for += dt;
         look_in -= dt;
-        if (!looked && still_for > 1 && look_in <= 0 && since_stop > 250) {
+        // Not yet at the marker, or a little too far: the doors stay closed.
+        const float off_mark = std::fabs(stop_near.left);
+        if (runs_empty() && !at_depot && still_for > 1 && in_depot(cars.empty() ? coords(lead) : middle())) {
+            at_depot = true;
+            logf("job: at the depot, empty");
+            vise_link::say("You are at the depot, Balsero Railyard. Park on any free track and get out to end your shift.");
+        }
+        const bool short_of_it = !station_stop.on && !cars.empty() && stop_near.here && stop_near.station && off_mark > 15 && off_mark < 150;
+        if (!looked && still_for > 1 && look_in <= 0 && since_stop > 250 && !short_of_it && !runs_empty()) {
             looked = true;
             arrive();
         }
+        if (out && station_stop.on && (open || coming || !riders.empty()))
+            clear_train();
+        if (station_stop.on) {
+            station_stop.left -= dt;
+            on_mark |= stop_near.station && stop_near.there;
+        }
+        board(dt);
+        if (station_stop.on && station_stop.left <= 0 && !open && !coming)
+            finish_stop();
+    }
+
+    void board(float dt) {
         if (!open || boarding.empty())
             return;
         for (size_t i = 0; i < boarding.size();)
@@ -1974,8 +2231,13 @@ struct Job {
 
     void end(bool goes_on) {
         live = false;
+        if (at_depot && !goes_on)
+            out = at_depot = false;
+        station_stop = {};  // getting out ends the stop, and it is paid as far as it went
         if (flag(cfg_job))
             depart();
+        hand_over_wages();
+        pay(std::exchange(fares, 0));
         for (Rider &r : riders) {
             let_go(r);
             give_back(r);
@@ -2131,6 +2393,13 @@ struct Crossings {
         float told = 0;       // seconds until the driver is told again
         int looks = 0;        // since it was last listed
         bool at_gate = false; // held for a gate, not only for the train
+        float half = 0;       // from its middle to its front, once it is known
+        float driver_in = 0;  // seconds until the driver is looked for again, when none was found
+        bool stuck = false;   // held in its place at a gate, until that opens
+        Vec3 pin, foot;       // that place, and the gate it waits at
+        float lift = 0;       // how much higher than asked the game puts it
+        bool lifted = false;  // that is known
+        bool loose = false;   // the game does not let it be held
     };
     struct Spot {
         float aside = 1e9f;   // metres from the middle of the track
@@ -2142,10 +2411,19 @@ struct Crossings {
 
     std::vector<Seen> seen;
     std::vector<Vec3> barriers;  // gates that are down or on their way
-    std::vector<Spot> arms;      // where they are along the path
+    // A gate as a driver meets it. It says for itself where its arm comes down, whatever the train's path ahead is taken
+    // to be: that is an estimate, and hundreds of metres ahead it can be off by more than the few metres between a gate
+    // and the track.
+    struct Bar {
+        Vec3 foot, across;   // where it stands, and the way its sign runs; zero if not known
+        Vec3 in;             // the way to the track, level, one metre long; zero if not known
+        bool down = false;   // the arm is down, or nearly
+    };
+    std::vector<Bar> bars;   // one for each of the barriers
     std::vector<Entity> cars;
     std::vector<Vec3> path;   // from the last car to the furthest place ahead
     size_t front = 0;         // the first car's place in it
+    bool on_known = false;    // the part ahead is the track itself, the way the switches are set
     float behind = 0;         // length of the part taken up by the train and the space kept free after it
     float clear = 8;          // that space
     struct Other { Entity train; Vec3 at, going; float seen = 0; };
@@ -2154,7 +2432,7 @@ struct Crossings {
     Vec3 was, way;
     float curve = 0, speed = 0, over = 0;
     bool moving = false;
-    int written = 0, stopped = 0, at_gates = 0, on_track = 0;
+    int written = 0, stopped = 0, at_gates = 0, on_track = 0, ran = 0, told_way = 0, put_backs = 0;
 
     static constexpr float period = .1f;
 
@@ -2164,6 +2442,8 @@ struct Crossings {
     std::vector<Middle> middles;
     void find_middles() {
         middles.clear();
+        if (on_known)
+            return;  // nothing is estimated
         std::vector<bool> used(barriers.size());
         for (size_t i = 0; i < barriers.size(); ++i) {
             if (used[i])
@@ -2194,10 +2474,10 @@ struct Crossings {
         return spot(p);
     }
 
-    // Now and then something goes wrong at a crossing ahead: a driver stops on the track, or one does not care about
-    // the gates. Only where the player can still stop.
+    // Now and then a car gets stuck on the crossing ahead: one that is close to it when the gates start to come down.
+    // Nobody passes a gate that is down. Only where the player can still stop.
     struct Trouble {
-        enum { none, stuck, careless } kind = none;
+        enum { none, stuck } kind = none;
         Vec3 at;            // the crossing
         Entity who;
         bool there = false; // stands on the track
@@ -2215,10 +2495,9 @@ struct Crossings {
             if (trouble.kind != Trouble::none || Job::pick(1, 100) > int(number(cfg_events)))
                 continue;
             trouble = {};
-            trouble.kind = Job::pick(0, 2) ? Trouble::stuck : Trouble::careless;
+            trouble.kind = Trouble::stuck;
             trouble.at = b;
-            logf("event: %s at the crossing near %.0f %.0f, %.0f m ahead",
-                 trouble.kind == Trouble::stuck ? "a stuck car" : "a careless driver", b.x, b.y, aim(b).along);
+            logf("event: a stuck car at the crossing near %.0f %.0f, %.0f m ahead", b.x, b.y, aim(b).along);
         }
         if (passed.size() > 12)
             passed.erase(passed.begin());
@@ -2233,17 +2512,17 @@ struct Crossings {
         }
     }
     // Whether this vehicle is the one in trouble, which is not made to wait.
-    bool in_trouble(Seen &v, const Spot &s, float gate, float since) {
+    bool in_trouble(Seen &v, const Spot &s, const Bar *bar, float since) {
         if (trouble.kind == Trouble::none)
             return false;
         const float stop = speed * speed / (2 * brakes);
         if (!trouble.who) {
             const float closing = v.going.x * s.to.x + v.going.y * s.to.y;
-            if (closing < 3 || gate <= 0 || s.aside < gate + 1 || s.aside > 60 || length(v.at - trouble.at) > 100 ||
+            if (closing < 3 || !bar || bar->down || !v.driver || s.aside > 60 || length(v.at - trouble.at) > 100 ||
                 ask(IS_ENTITY_A_MISSION_ENTITY, {v.vehicle.a, v.vehicle.b}))
                 return false;
             const float takes = s.aside / closing + 1;
-            if (s.along < (trouble.kind == Trouble::stuck ? stop + 90 : 60) + speed * takes)
+            if (s.along < stop + 90 + speed * takes)
                 return false;
             trouble.who = v.vehicle;
             v.held = v.at_gate = false;
@@ -2252,14 +2531,6 @@ struct Crossings {
         }
         if (!(v.vehicle == trouble.who))
             return false;
-        if (trouble.kind == Trouble::careless) {
-            const float closing = v.going.x * s.to.x + v.going.y * s.to.y;
-            if (closing < -1 && s.aside > 8) {
-                logf("event: over, across");
-                trouble = {};
-            }
-            return true;
-        }
         if (!trouble.there) {
             if (s.aside > 2.2f)
                 return true;
@@ -2372,6 +2643,29 @@ struct Crossings {
         path.push_back(p);
         front = path.size() - 1;
         const float reach = std::max(60.f, std::min(800.f, speed * 20));
+        const Vec3 lead_at = coords(first);
+        const std::vector<depot::Spot3> real = depot::route_ahead({lead_at.x, lead_at.y, lead_at.z, way.x, way.y}, half + reach);
+        if (on_known != (real.size() > 1) && told_way++ < 20)
+            logf("crossing: the way ahead is %s", on_known ? "only an estimate from here" : "known, as the switches are set");
+        on_known = real.size() > 1;
+        if (on_known) {  // in steps of 5 metres, from the front of the first car
+            const float up = lead_at.z - real[0].z;
+            float gone = 0, next = half;
+            for (size_t i = 1; i < real.size(); ++i) {
+                const Vec3 a{real[i - 1].x, real[i - 1].y, real[i - 1].z + up}, d = Vec3{real[i].x, real[i].y, real[i].z + up} - a;
+                const float size = length(d);
+                for (; size > .01f && next <= gone + size; next += 5) {
+                    const float t = (next - gone) / size;
+                    const Vec3 on{a.x + d.x * t, a.y + d.y * t, a.z + d.z * t};
+                    if (next == half)
+                        path.back() = on;
+                    else
+                        path.push_back(on);
+                }
+                gone += size;
+            }
+            return;
+        }
         for (float s = 0; s < reach; s += 5) {
             angle += curve * 5;
             if (std::fabs(curve) * s > 2.4f)
@@ -2379,6 +2673,16 @@ struct Crossings {
             p = p + Vec3{std::cos(angle) * 5, std::sin(angle) * 5, slope * 5};
             path.push_back(p);
         }
+    }
+
+    // Whether the way of the train crosses the line between two places on the ground.
+    bool crosses(Vec3 a, Vec3 b) const {
+        const auto side = [](Vec3 p, Vec3 q, Vec3 r) { return (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x); };
+        for (size_t i = 0; i + 1 < path.size(); ++i)
+            if (std::fabs(path[i].z - a.z) < 6 && side(a, b, path[i]) * side(a, b, path[i + 1]) <= 0 &&
+                side(path[i], path[i + 1], a) * side(path[i], path[i + 1], b) < 0)
+                return true;
+        return false;
     }
 
     Spot spot(Vec3 p) const {
@@ -2405,30 +2709,148 @@ struct Crossings {
         return best;
     }
 
-    // How far from the track the closed gate in front of this place is, or 0. An arm reaches some 10 metres
-    // along the track from its post.
-    float gate_before(const Spot &s) const {
-        float best = 0;
-        if (!s.on)
-            return 0;
-        for (const Spot &g : arms)
-            if (g.aside > 2 && g.aside < 25 && std::fabs(g.along - s.along) < 14 && std::fabs(g.above - s.above) < 4 &&
-                g.to.x * s.to.x + g.to.y * s.to.y > .3f)
-                best = std::max(best, g.aside);
+    // Which way the track is from each gate: where the gate on the other side of it stands. One that stands alone is
+    // judged by the path.
+    void face(Bar &b, const std::vector<Bar> &all) const {
+        const Vec3 road{-b.across.y, b.across.x, 0};
+        // The gate across from it stands the same way. Where roads meet at the track, any gate beyond it will do.
+        for (const bool same : {true, false}) {
+            if (flat(b.across) < .5f || flat(b.in) > .5f)
+                break;
+            float nearest = 45;
+            for (const Bar &o : all) {
+                const Vec3 to = o.foot - b.foot;
+                const float deep = to.x * road.x + to.y * road.y, far = flat(to);
+                const bool alike = std::fabs(o.across.x * b.across.x + o.across.y * b.across.y) > .85f;
+                if (far < nearest && std::fabs(to.z) < 4 &&
+                    std::fabs(deep) > (same ? 5 : 8) && (alike || !same)) {
+                    nearest = far;
+                    b.in = deep > 0 ? road : Vec3{-road.x, -road.y, 0};
+                }
+            }
+        }
+        if (flat(b.in) > .5f)
+            return;
+        const Spot s = aim(b.foot);
+        if (!s.on || s.aside < .5f || s.aside > 40)
+            return;
+        const float deep = s.to.x * road.x + s.to.y * road.y;
+        b.in = std::fabs(deep) < .3f ? s.to : deep > 0 ? road : Vec3{-road.x, -road.y, 0};
+    }
+    // How far it is from a place to the arm, straight on, and how far left of the post. Below zero is past it. A gate
+    // stands on the right of the road and its arm reaches some 10 metres to the left.
+    static float before(const Bar &b, Vec3 p) { return (b.foot.x - p.x) * b.in.x + (b.foot.y - p.y) * b.in.y; }
+    static float left_of(const Bar &b, Vec3 p) { return (p.y - b.foot.y) * b.in.x - (p.x - b.foot.x) * b.in.y; }
+    static constexpr float arm_left = 13, arm_right = -4;
+
+    // The closest gate that a vehicle is coming to, or that it is held at.
+    const Bar *bar_before(const Seen &v) const {
+        const Bar *best = nullptr;
+        float nearest = 90;
+        for (const Bar &b : bars) {
+            const float far = before(b, v.at);
+            if (flat(b.in) < .5f || far < 0 || far >= nearest || std::fabs(b.foot.z - v.at.z) > 4 + .06f * far)
+                continue;
+            const float closing = v.going.x * b.in.x + v.going.y * b.in.y;
+            float left = left_of(b, v.at);
+            if (!v.held) {
+                if (closing < .5f)
+                    continue;
+                left += (v.going.y * b.in.x - v.going.x * b.in.y) * far / closing;  // where it will be at the arm
+            }
+            if (left < arm_right || left > arm_left)
+                continue;
+            nearest = far;
+            best = &b;
+        }
         return best;
+    }
+    const Bar *bar_at(Vec3 foot) const {
+        const auto b = std::find_if(bars.begin(), bars.end(), [&](const Bar &o) { return length(o.foot - foot) < .5f; });
+        return b == bars.end() || flat(b->in) < .5f ? nullptr : &*b;
+    }
+    // The room a vehicle without a driver has: to the arm, or to the last one that is held there in its lane.
+    float room_for(const Seen &v, const Bar &b) const {
+        const float mine = before(b, v.at);
+        float room = mine - v.half;
+        for (const Seen &o : seen)
+            if (o.stuck && !(o.vehicle == v.vehicle) && length(o.foot - b.foot) < .5f && before(b, o.pin) < mine + 1 &&
+                std::fabs(left_of(b, o.pin) - left_of(b, v.at)) < 2.5f)
+                room = std::min(room, mine - before(b, o.pin) - o.half - v.half - 1.5f);
+        return room;
+    }
+    void put_back(Seen &v) const {
+        call(SET_ENTITY_COORDS, {v.vehicle.a, v.vehicle.b, xy(v.pin), pengvin::cell(v.pin.z - v.lift), 0, 0, 0, 0, pengvin::cell(-1.f)});
+    }
+    // Far from the player the game drives on with a vehicle that is frozen. So each frame it is put back where it was.
+    void keep_in_place() {
+        for (Seen &v : seen) {
+            if (!v.stuck || !exists(v.vehicle))
+                continue;
+            const float off = flat(coords(v.vehicle) - v.pin);
+            if (off < .15f)
+                continue;
+            if (off > 20) {  // being put back does nothing, or the game has moved it elsewhere
+                v.loose = true;
+                v.held = v.at_gate = false;
+                v.fresh = true;
+                thaw(v);
+                if (written++ < 150)
+                    logf("crossing: %016llx cannot be held, it is %.0f m from its place", static_cast<unsigned long long>(model_of(v.vehicle)), off);
+                continue;
+            }
+            put_back(v);
+            ++put_backs;
+            if (v.lifted)
+                continue;
+            const Vec3 there = coords(v.vehicle);
+            if (flat(there - v.pin) > .5f)
+                continue;
+            v.lifted = true;
+            const float up = there.z - v.pin.z;
+            if (std::fabs(up) > .02f && std::fabs(up) < 4) {
+                v.lift = up;
+                put_back(v);
+            }
+        }
     }
     // Whether a vehicle is where the arm of this gate comes down.
     bool under(Vec3 gate) const {
-        const Spot g = aim(gate);
-        for (const Seen &v : seen) {
-            const Spot s = aim(v.at);
-            if (std::fabs(s.aside - g.aside) < 3.5f && std::fabs(s.along - g.along) < 12 &&
-                std::fabs(s.above - g.above) < 4 && g.to.x * s.to.x + g.to.y * s.to.y > .3f)
-                return true;
-        }
+        for (const Bar &b : bars)
+            if (length(b.foot - gate) < .5f && flat(b.in) > .5f)
+                for (const Seen &v : seen) {
+                    const float left = left_of(b, v.at);
+                    if (std::fabs(before(b, v.at)) < std::max(3.5f, v.half + .5f) && left > arm_right && left < arm_left &&
+                        std::fabs(v.at.z - b.foot.z) < 4)
+                        return true;
+                }
         return false;
     }
-    static constexpr float before_gate = 5.5f;  // from the middle of a stopped vehicle to the arm
+    // From the middle of a vehicle to its front.
+    static float half_of(Entity vehicle) {
+        static std::vector<std::pair<uint64_t, float>> known;
+        const uint64_t model = model_of(vehicle);
+        for (const auto &[m, half] : known)
+            if (m == model)
+                return half;
+        alignas(16) float low[4] = {}, high[4] = {};
+        const bool good = model && call(GET_MODEL_DIMENSIONS, {model, reinterpret_cast<uint64_t>(low), reinterpret_cast<uint64_t>(high)}) &&
+                          high[1] > .3f && high[1] < 20;
+        if (!good)
+            return 3.5f;
+        known.push_back({model, high[1]});
+        return high[1];
+    }
+    // Whether it is close behind another one at the same speed, as a trailer is. A trailer has no driver either, and must
+    // not be stopped while its truck goes on.
+    bool towed(const Seen &v) const {
+        const Vec3 way{v.going.x / std::max(.1f, v.speed), v.going.y / std::max(.1f, v.speed), 0};
+        return std::any_of(seen.begin(), seen.end(), [&](const Seen &o) {
+            const Vec3 to = o.at - v.at, faster = o.going - v.going;
+            const float ahead = to.x * way.x + to.y * way.y;
+            return !(o.vehicle == v.vehicle) && ahead > 1 && flat(to) < v.half + o.half + 4 && length(faster) < 2;
+        });
+    }
 
     // Vehicles around the player, and around the drivers and people closest to the track ahead: a list
     // reaches some 60 metres from its owner.
@@ -2514,24 +2936,27 @@ struct Crossings {
         for (size_t i = 0; i < far.size() && asked.size() < most; ++i)
             ask_one(far[i].second);
         seen.erase(std::remove_if(seen.begin(), seen.end(), [](const Seen &v) {
-            return (v.looks > 50 && !v.held) || !exists(v.vehicle);
+            return (v.looks > 50 && !v.held && !v.stuck) || !exists(v.vehicle);
         }), seen.end());
     }
 
-    // Whether this one has to stop before a closed gate, `gate` metres from the track. The game's drivers do
-    // not see a gate the mod has closed, and far from the player it is not even solid.
-    bool must_wait(const Seen &v, const Spot &s, float gate) const {
-        if (gate <= 0 || s.aside > 90 || s.aside < gate + 1.5f)
-            return false;  // under it or past it already: let them get out
+    // Whether this one has to stop before a closed gate. The game's drivers do not see a gate the mod has closed, and far
+    // from the player it is not even solid.
+    bool must_wait(const Seen &v, const Bar *bar) const {
+        if (!bar)
+            return false;
+        const float room = before(*bar, v.at) - v.half;
+        if (room < -1)
+            return false;  // under it already: let it get out
         if (v.held && v.at_gate)
             return true;
-        const float closing = v.going.x * s.to.x + v.going.y * s.to.y;
+        const float closing = v.going.x * bar->in.x + v.going.y * bar->in.y;
         if (closing < .5f)
             return false;
-        const float room = s.aside - gate - before_gate;
-        if (closing * closing > 2 * 13 * std::max(.3f, s.aside - gate - 3))
-            return false;  // cannot stop any more
-        return room < closing * closing / 10 + closing * .3f;
+        // Whoever is too close when the arm starts to come down drives on. Once it is down nobody does.
+        if ((v.driver || !bar->down) && closing * closing > 2 * (bar->down ? 40 : 9) * std::max(.3f, room))
+            return false;
+        return room - 2 < closing * closing / 10 + closing * .3f;
     }
 
     // Whether this one has to stop, now or still.
@@ -2558,6 +2983,7 @@ struct Crossings {
     }
 
     void step(Entity player, Entity lead, Entity cab, float train_speed, bool backwards, float dt) {
+        keep_in_place();
         over += dt;
         if (over < period)
             return;
@@ -2567,12 +2993,9 @@ struct Crossings {
         if (!flag(cfg_crossings))
             return let_go();
         if (path.empty())
-            return;
+            return let_go();
         search(player, lead);
-        arms.clear();
         find_middles();
-        for (const Vec3 &at : barriers)
-            arms.push_back(aim(at));
         look_for_trouble(since);
         others.erase(std::remove_if(others.begin(), others.end(), [](const Other &o) { return o.seen > 5 || !exists(o.train); }),
                      others.end());
@@ -2583,30 +3006,70 @@ struct Crossings {
             o.seen += since;
         }
         const Entity own = vehicle_of(player);
+        const Vec3 self = coords(player);
         for (Seen &v : seen) {
-            const Vec3 now = coords(v.vehicle);
+            const Vec3 now = v.stuck ? v.pin : coords(v.vehicle);
             const Vec3 step = now - v.at;
             v.at = now;
             if (v.fresh || length(step) > 12) {  // the first look, or moved by the game
                 v.fresh = false;
                 v.going = {};
                 v.speed = 0;
+                v.half = half_of(v.vehicle);
                 v.driver = entity(GET_PED_IN_VEHICLE_SEAT, {v.vehicle.a, v.vehicle.b, driver_seat});
                 continue;
             }
             v.going = {step.x / since, step.y / since, step.z / since};
             v.speed = length(v.going);
-            if (v.vehicle == own || !v.driver || v.driver == player)
+            // Far from the player the game moves traffic now and then, not every frame, and may not have made the driver yet.
+            if (!bars.empty() && !v.stuck && (v.speed < .1f || v.speed > 40)) {
+                const float real_speed = std::fabs(speed_of(v.vehicle));
+                if (real_speed > 1 && real_speed < 60) {
+                    v.going = turned({0, real_speed, 0}, heading(v.vehicle));
+                    v.speed = real_speed;
+                }
+            }
+            if (!v.driver && (v.driver_in -= since) <= 0) {
+                v.driver_in = .5f;
+                v.driver = entity(GET_PED_IN_VEHICLE_SEAT, {v.vehicle.a, v.vehicle.b, driver_seat});
+            }
+            if (v.vehicle == own || (v.driver && v.driver == player)) {
+                thaw(v);
                 continue;
+            }
             const Spot s = aim(now);
-            const float gate = gate_before(s);
-            if (in_trouble(v, s, gate, since))
+            for (const Bar &b : bars) {
+                const float left = left_of(b, now);
+                if (b.down && flat(b.in) > .5f && before(b, now - step) > 0 && before(b, now) <= 0 && left > arm_right &&
+                    left < arm_left && std::fabs(now.z - b.foot.z) < 4) {
+                    ++ran;
+                    if (written++ < 150)
+                        logf("crossing: %016llx went past a gate that is down at %.0f m/s, driver %s, %s, near %.0f %.0f",
+                             static_cast<unsigned long long>(model_of(v.vehicle)), v.speed, v.driver ? "known" : "not found",
+                             v.held ? "told to stop" : "not told", now.x, now.y);
+                }
+            }
+            const bool out_of_sight = flat(now - self) > 60;  // nobody sees it jump
+            // Who waits keeps to that gate. One without a driver does so also when it got past the arm since the last look: then
+            // it is put back.
+            const Bar *mine = v.held && v.at_gate && !v.loose ? bar_at(v.foot) : nullptr;
+            if (mine && v.driver && !v.stuck) {  // it may have turned off
+                const float left = left_of(*mine, now), room = before(*mine, now) - v.half;
+                if (room < -1 || room > 60 || left < arm_right - 4 || left > arm_left + 4)
+                    mine = nullptr;
+            }
+            const Bar *const bar = mine ? mine : bar_before(v);
+            if (in_trouble(v, s, bar, since))
                 continue;
-            const bool waits = must_wait(v, s, gate);
-            const bool hold = waits || must_hold(v, s);
+            const bool waits = mine ? v.stuck || before(*mine, now) - v.half > (out_of_sight && !v.driver ? -12 : -1) : must_wait(v, bar) && (v.driver || v.held || !towed(v));
+            if (waits)
+                v.foot = bar->foot;
+            const bool hold = waits || (v.driver && must_hold(v, s));
             if (hold && !v.held) {
                 v.driver = entity(GET_PED_IN_VEHICLE_SEAT, {v.vehicle.a, v.vehicle.b, driver_seat});
-                if (!exists(v.driver) || v.driver == player || ask(IS_ENTITY_DEAD, {v.driver.a, v.driver.b}) ||
+                // At a gate, one whose driver cannot be read is stopped too.
+                if ((!waits && !exists(v.driver)) || (v.driver && v.driver == player) ||
+                    (v.driver && ask(IS_ENTITY_DEAD, {v.driver.a, v.driver.b})) ||
                     ask(IS_ENTITY_A_MISSION_ENTITY, {v.vehicle.a, v.vehicle.b}))
                     continue;
                 ++stopped;
@@ -2615,7 +3078,7 @@ struct Crossings {
                 if (written++ < 150)
                     logf("crossing: stopping %016llx%s, %.0f m from the track at %.0f m/s, %.0f m ahead of a train at %.0f m/s, "
                          "%.0f %.0f %.0f", static_cast<unsigned long long>(model_of(v.vehicle)),
-                         waits ? " at a gate" : "", s.aside, v.speed,
+                         !waits ? "" : v.driver ? " at a gate" : " at a gate, no driver found", s.aside, v.speed,
                          s.along, speed, now.x, now.y, now.z);
             }
             if (!hold && v.held && s.aside < 5 && s.on && s.along > -behind) {
@@ -2625,22 +3088,49 @@ struct Crossings {
             }
             v.held = hold;
             v.at_gate = waits;
-            if (!hold || !exists(v.driver))
+            // Far from the player the game moves traffic without a driver, and that goes on whatever speed it is given. And a
+            // driver who brakes still creeps on, a metre or so every few seconds, and is under the arm before the train has
+            // passed. So both are held in their place at the gate until it opens, whether a driver turns up meanwhile or not.
+            const bool stays = waits && !v.loose;
+            if (stays && !v.stuck) {
+                const float room = v.driver ? before(*bar, now) - v.half : room_for(v, *bar);
+                if (v.driver ? room < .4f || (room < 3 && v.speed < 1.5f) : room < 1.5f + .3f * v.speed) {
+                    v.stuck = true;
+                    v.pin = now;
+                    if (const float back = .5f - room; back > 0 && out_of_sight) {  // the way it came
+                        const Vec3 way = v.speed > 1 ? Vec3{v.going.x / v.speed, v.going.y / v.speed, 0} : bar->in;
+                        const float most = back / std::max(.5f, way.x * bar->in.x + way.y * bar->in.y);
+                        v.pin = {now.x - way.x * most, now.y - way.y * most, now.z};
+                    }
+                    v.at = v.pin;
+                    call(SET_ENTITY_VELOCITY, {v.vehicle.a, v.vehicle.b, 0, 0});  // or it goes on with it when it is let go
+                    call(FREEZE_ENTITY_POSITION, {v.vehicle.a, v.vehicle.b, 1});
+                    if (written++ < 150)
+                        logf("crossing: %016llx %s and is held in its place, %.1f m from the arm, %.0f m from you",
+                             static_cast<unsigned long long>(model_of(v.vehicle)), v.driver ? "has stopped" : "has no driver",
+                             before(*bar, v.pin) - v.half, length(v.pin - self));
+                }
+            } else if (!stays) {
+                thaw(v);
+            }
+            if (!hold)
                 continue;
             v.told -= since;
-            if (v.told <= 0) {
+            if (v.told <= 0 && exists(v.driver)) {
                 v.told = .8f;
                 call(TASK_VEHICLE_TEMP_ACTION, {v.driver.a, v.driver.b, v.vehicle.a, v.vehicle.b, 27, 1500});
             }
             // Brakes alone would not do: help them.
-            const float closing = v.going.x * s.to.x + v.going.y * s.to.y;
-            const float line = waits ? gate + 4 : 7;  // the last place for its middle
+            const Vec3 to = waits ? bar->in : s.to;
+            const float closing = v.going.x * to.x + v.going.y * to.y;
+            const float room = waits ? before(*bar, now) - v.half - 1 : s.aside - 7;  // to the last place for it
             if (closing > .05f && ((s.aside < 9 && v.speed < 6 && s.along < std::max(15.f, speed * 4)) ||
-                                   (waits && s.aside < gate + before_gate + 1 && v.speed < 4))) {
+                                   (waits && (room < .3f || (room < 2 && v.speed < 4))))) {
                 // The game lets a braking driver roll on slowly, into the side of the train.
                 call(SET_ENTITY_VELOCITY, {v.vehicle.a, v.vehicle.b, 0, 0});
-            } else if (closing > 1 && closing * closing / (2 * std::max(.5f, s.aside - line)) > 5) {
-                const float keep = std::max(0.f, 1 - 14 * since / v.speed);
+            } else if (closing > 1 && closing * closing / (2 * std::max(.5f, room)) > 5) {
+                const float brake = std::max(14.f, waits ? 1.2f * closing * closing / (2 * std::max(.5f, room)) : 0.f);
+                const float keep = std::max(0.f, 1 - brake * since / v.speed);
                 const Vec3 slower{v.going.x * keep, v.going.y * keep, v.going.z * keep};
                 call(SET_ENTITY_VELOCITY, {v.vehicle.a, v.vehicle.b, xy(slower), pengvin::cell(slower.z)});
             }
@@ -2684,7 +3174,13 @@ struct Crossings {
     }
 
     // The brakes come off by themselves, 1.5 seconds after a driver was last told.
+    static void thaw(Seen &v) {
+        if (std::exchange(v.stuck, false) && exists(v.vehicle))
+            call(FREEZE_ENTITY_POSITION, {v.vehicle.a, v.vehicle.b, 0});
+    }
     void let_go() {
+        for (Seen &v : seen)
+            thaw(v);
         seen.clear();
         trouble = {};
     }
@@ -2707,9 +3203,12 @@ struct Crossings {
         }
         return worst_lean < .97f || worst_bend > .6f;
     }
-    void end() const {
+    void end() {
+        for (Seen &v : seen)
+            thaw(v);
         logf("crossing: the train took up %.0f m with %zu cars", behind, cars.size());
-        logf("crossing: %d vehicles stopped, %d of them at gates, %d too late", stopped, at_gates, on_track);
+        logf("crossing: %d vehicles stopped, %d of them at gates, %d too late, %d past a gate that was down, put back %d times", stopped,
+             at_gates, on_track, ran, put_backs);
     }
 };
 
@@ -2780,6 +3279,7 @@ struct Gates {
     struct Gate {
         uint64_t id = 0;
         uintptr_t record = 0;
+        uint64_t model = 0;
         Vec3 at, across;                // where it stands, and the way its sign runs; zero if not known
         bool theirs = false;            // one of the game's trains is there too: its lamps and bell are on
         bool closing = false, reported = false, locked = false, skipped = false;
@@ -2791,6 +3291,8 @@ struct Gates {
         float lowest = 1, highest = 0;  // while closing, and while the train is on the crossing
         float for_now = 0;              // seconds since it was asked to close, or locked
         float shut_for = 0;             // seconds since it had to open again and has not
+        std::vector<Vec3> others;       // the gates on the other side of track that runs between them
+        float others_in = 0;            // seconds until those are looked for again
         // The door as the game has it now.
         float ratio = 0, wish = 0;
         uint32_t flags = 0;
@@ -2807,6 +3309,7 @@ struct Gates {
         }
     };
     std::vector<Gate> gates;
+    inline static std::vector<Vec3> known;  // where those stand, for whoever puts something on the track
     float search_in = 0;
     int closed = 0, written = 0;
     bool listed = false, refused = false;
@@ -2822,10 +3325,9 @@ struct Gates {
         return h & 0x8000 ? -v : v;
     }
     // Where the object of a door is, if it is a crossing gate.
-    static bool gate_at(uint32_t handle, Vec3 &at, Vec3 &across) {
+    static bool gate_at(uint32_t handle, uint64_t &model, Vec3 &at, Vec3 &across) {
         uintptr_t pool, items, flags, model_at;
         uint32_t size, capacity, mask, state, sector;
-        uint64_t model;
         const uint32_t index = handle & 0x1FFFF;
         if (!read(pengvin::host->title_base + objects_at, pool) || !read(pool, items) || !read(pool + 8, size) ||
             !read(pool + 12, capacity) || !read(pool + 40, flags) || !read(pool + 48, mask) || index >= capacity ||
@@ -2869,7 +3371,7 @@ struct Gates {
                 Gate gate;
                 if (old != gates.end()) {
                     old->record = d.record;
-                } else if (gate_at(handle, gate.at, gate.across)) {
+                } else if (gate_at(handle, gate.model, gate.at, gate.across)) {
                     gate.id = d.id;
                     gate.record = d.record;
                     gates.push_back(gate);
@@ -2880,11 +3382,55 @@ struct Gates {
             listed = true;
             logf("gates: %d doors close by, %zu are crossing gates", loaded, gates.size());
         }
+        known.clear();
+        for (const Gate &g : gates)
+            known.push_back(g.at);
+    }
+
+    // The gates across the track from this one: the closest that stand the same way, with nothing in between.
+    void find_others(Gate &gate) const {
+        gate.others.clear();
+        gate.others_in = 10;
+        const auto deep = [&](const Gate &o) {  // along the road
+            const Vec3 to = o.at - gate.at;
+            const bool alike = std::fabs(o.across.x * gate.across.x + o.across.y * gate.across.y) > .85f && std::fabs(to.z) < 4;
+            return &o != &gate && alike && Crossings::flat(to) < 60 ? to.y * gate.across.x - to.x * gate.across.y : 0;
+        };
+        for (const Gate &o : gates) {
+            const float far = deep(o);
+            if (std::fabs(far) < 5 || length(o.at - gate.at) > 45)
+                continue;
+            const bool hidden = std::any_of(gates.begin(), gates.end(), [&](const Gate &m) {
+                const float to = deep(m);
+                return to * far > 0 && std::fabs(to) > 3 && std::fabs(to) < std::fabs(far) - 3;
+            });
+            if (!hidden && depot::track_between({gate.at.x, gate.at.y, gate.at.z}, {o.at.x, o.at.y, o.at.z}))
+                gate.others.push_back(o.at);
+        }
+    }
+    // Whether the way of the train, as the switches are set, goes over the crossing of this gate.
+    static bool on_way(const Gate &gate, const Crossings::Spot &s, const Crossings &line) {
+        if (!gate.others.empty())
+            return std::any_of(gate.others.begin(), gate.others.end(), [&](Vec3 o) { return line.crosses(gate.at, o); });
+        // One that stands alone: the way has to run close by, or over the road behind or before it.
+        if (std::fabs(s.above) > 6 || s.aside > 25)
+            return false;
+        if (s.aside < (Crossings::flat(gate.across) < .5f ? 10 : 6))
+            return true;
+        const Vec3 road{-gate.across.y * 22, gate.across.x * 22, 0};
+        for (const float side : {5.f, -5.f}) {
+            const Vec3 lane = gate.at + Vec3{gate.across.x * side, gate.across.y * side, 0};
+            if (Crossings::flat(gate.across) > .5f && line.crosses(lane - road, lane + road))
+                return true;
+        }
+        return false;
     }
 
     // Whether the train is close enough to close a gate that is open.
-    static bool wanted(const Crossings::Spot &s, const Crossings &line) {
+    static bool wanted(const Gate &gate, const Crossings::Spot &s, const Crossings &line) {
         const float ahead = std::max(0.f, s.along);
+        if (line.on_known && !on_way(gate, s, line))
+            return false;
         if (!s.on || s.aside > 25 + .06f * ahead || std::fabs(s.above) > 6 + .03f * ahead)
             return false;
         if (s.along <= line.clear - line.behind)
@@ -2898,6 +3444,10 @@ struct Gates {
         if (s.along <= .5f - line.behind)
             return s.aside < 30;
         const float ahead = std::max(0.f, s.along);
+        if (line.on_known && ahead > 0 && !on_way(gate, s, line)) {  // a switch was changed
+            gate.unsure += dt;
+            return gate.unsure < 1.5f;
+        }
         const bool near = s.on && s.aside < 40 + .12f * ahead && std::fabs(s.above) < 8 + .05f * ahead &&
                           s.along < std::max(120.f, line.speed * 25);
         const bool waits = near && s.along > 15 && line.speed < .5f;  // stands at a platform before it
@@ -2925,6 +3475,7 @@ struct Gates {
 
     void step(Crossings &line, float dt) {
         line.barriers.clear();
+        line.bars.clear();
         if (refused || line.path.empty())
             return;
         search_in -= dt;
@@ -2933,12 +3484,15 @@ struct Gates {
             search();
         }
         const bool on = flag(cfg_gates);
+        const std::vector<Crossings::Bar> known = all();
         std::vector<Vec3> kept;  // where a gate stays closed
+        for (Gate &gate : gates)
+            gate.others_in -= dt;
+        if (const auto next = std::find_if(gates.begin(), gates.end(), [](const Gate &g) { return g.others_in <= 0; }); next != gates.end())
+            find_others(*next);
         for (Gate &gate : gates) {
             const Crossings::Spot spot = line.spot(gate.at);
-            gate.want = on && (gate.closing ? still_wanted(gate, spot, line, dt) : wanted(spot, line));
-            if (gate.want && !gate.closing) {
-            }
+            gate.want = on && (gate.closing ? still_wanted(gate, spot, line, dt) : wanted(gate, spot, line));
             if (gate.want && gate.closing)
                 kept.push_back(gate.at);
         }
@@ -2947,7 +3501,7 @@ struct Gates {
                 return;
             const Crossings::Spot spot = line.spot(gate.at);
             // The gates of one crossing stay down together: the path ahead may seem to miss one of them.
-            const bool close = gate.want || (on && gate.closing && std::any_of(kept.begin(), kept.end(), [&](Vec3 k) {
+            const bool close = gate.want || (on && gate.closing && !line.on_known && std::any_of(kept.begin(), kept.end(), [&](Vec3 k) {
                                                  return length(k - gate.at) < 45; }));
             const auto name = static_cast<unsigned long long>(gate.id);
             if (!(close || gate.closing || gate.shut_for > 0) || !gate.look()) {
@@ -2988,6 +3542,8 @@ struct Gates {
                 if (gate.skipped)
                     continue;
                 line.barriers.push_back(gate.at);
+                line.bars.push_back({gate.at, gate.across, {}, gate.ratio < .3f});
+                line.face(line.bars.back(), known);
                 if (gate.broken() || (gate.locked && gate.ratio > .15f && gate.for_now > 3 && gate.tries >= 3)) {
                     // Knocked off by a vehicle, or it will not stay down. Only this one is left alone.
                     note("gates: %016llx %s, at %.2f, flags %08x, leaving it alone", name,
@@ -3031,6 +3587,14 @@ struct Gates {
                 set(gate, 1);
             }
         }
+    }
+
+    // Every gate there is, for which way the track is from the closed ones.
+    std::vector<Crossings::Bar> all() const {
+        std::vector<Crossings::Bar> out;
+        for (const Gate &gate : gates)
+            out.push_back({gate.at, gate.across, {}, false});
+        return out;
     }
 
     // None may stay down when the mod lets go of the train.
@@ -3082,78 +3646,28 @@ struct Motion {
     }
 };
 
+#include "crossing_bell.hpp"
+
 // The bell and the red lights of a crossing, from the moment its gates start to close until they are let go. The game
-// gives neither to this train. The bell is made here and played by the launcher, louder the closer the player is.
-// The lamps of a crossing, lit: a red glow drawn over the picture at the place of each lens.
-namespace glow {
-
-struct Spot { float x, y, size, strength; };  // fractions of the view, the size by its height
-std::mutex lock;
-std::vector<Spot> spots;
-std::chrono::steady_clock::time_point drawn;
-
-void show(std::vector<Spot> now) {
-    std::lock_guard<std::mutex> hold(lock);
-    spots = std::move(now);
-    drawn = std::chrono::steady_clock::now();
-}
-
-// A bright middle the size of the lens, and light around it. Four times as wide as the lens.
-constexpr uint32_t side = 64;
-std::vector<uint8_t> picture() {
-    std::vector<uint8_t> out(side * side * 4);
-    for (uint32_t y = 0; y < side; ++y)
-        for (uint32_t x = 0; x < side; ++x) {
-            const float from = std::hypot(float(x) + .5f - side / 2.f, float(y) + .5f - side / 2.f) / (side / 2.f);
-            const float lens = std::max(0.f, std::min(1.f, (.27f - from) / .05f));
-            const float around = .55f * std::pow(std::max(0.f, 1 - from), 2.5f);
-            const float all = std::min(1.f, lens + around), hot = lens * std::max(0.f, 1 - from / .25f);
-            uint8_t *p = &out[(y * side + x) * 4];
-            // Darker where it is thinner, so that it looks right whichever way the launcher blends it.
-            p[0] = uint8_t(255 * all);
-            p[1] = uint8_t((20 + 130 * hot) * all);
-            p[2] = uint8_t((12 + 90 * hot) * all);
-            p[3] = uint8_t(255 * all);
-        }
-    return out;
-}
-
+// gives neither to this train. The bell is in crossing_bell.hpp.
+// All that the mod draws over the game's picture comes from here.
 void overlay(uintptr_t, const pengvin_overlay_t *surface) {
-    static uint32_t canvas = 0;
-    static bool made = false;
-    std::vector<Spot> now;
-    {
-        std::lock_guard<std::mutex> hold(lock);
-        if (std::chrono::steady_clock::now() - drawn < std::chrono::milliseconds(150))  // not while the game is paused
-            now = spots;
-    }
-    if (!now.empty() && !made && surface->canvas_create && surface->canvas_update) {
-        made = true;
-        const auto pixels = picture();
-        canvas = surface->canvas_create(surface->ctx, side, side);
-        if (canvas)
-            surface->canvas_update(surface->ctx, canvas, pixels.data(), pixels.size(), side * 4);
-    }
-    if (canvas && surface->canvas_draw)
-        for (const Spot &s : now) {
-            const float wide = std::max(6.f, s.size * 4 * surface->height);
-            surface->canvas_draw(surface->ctx, canvas, s.x * surface->width - wide / 2, s.y * surface->height - wide / 2, wide, wide,
-                                 1, 1, 1, s.strength);
-        }
+    if (world::behind)
+        return;
     world::draw(surface);
+    shapes::draw(surface);
     pengvin::draw(surface);
 }
 
-}  // namespace glow
-
 struct Signals {
-    bool ringing = false, silent = false, lit = false, shone = false;
-    float since = 0, listen_in = 0;
+    bool lit = false;
+    float since = 0;
+    CrossingBell bell;
 
-    // Sign, lamps and arm of a crossing are one object: prop_am_barrier_train_01a, b and c. Four lamps hang on its pole, two
-    // for each side of the road. Measured from pictures, in metres from the place the game gives for it, which is a little
-    // below the ground.
-    static constexpr float lamp_height = 3.35f, lamp_side = .36f, lamp_out = .55f, lens = .15f;
+    // Most gates are one object with a pole, a sign and four lamps, two for each side of the road: prop_am_barrier_train_01a and c, 5.7 m
+    // high. Measured from pictures, in metres from the place the game gives for it, which is a little below the ground. 01b, 2.4 m high,
+    // is only a low post with an arm.
+    static constexpr float lamp_height = 3.35f, lamp_side = .36f, lamp_out = .55f;
     struct Post {
         uint64_t gate;
         Entity object;
@@ -3162,6 +3676,22 @@ struct Signals {
     };
     std::vector<Post> posts;
     float look_in = 0;
+
+    // Whether a gate has the pole with the lamps, by how high it is.
+    static bool has_lamps(uint64_t model) {
+        static std::vector<std::pair<uint64_t, bool>> known;
+        for (const auto &[m, has] : known)
+            if (m == model)
+                return has;
+        alignas(16) float low[4] = {}, high[4] = {};
+        const bool good = call(GET_MODEL_DIMENSIONS, {model, reinterpret_cast<uint64_t>(low), reinterpret_cast<uint64_t>(high)}) &&
+                          high[2] - low[2] > .5f && high[2] - low[2] < 20;
+        const bool has = good ? high[2] - low[2] > lamp_height + 1 : model == 0xF4E2F709C3C8A837;
+        logf("signals: gates of model %016llx are %.1f m high, %s", static_cast<unsigned long long>(model), high[2] - low[2],
+             has ? "with lamps" : "without lamps");
+        known.push_back({model, has});
+        return has;
+    }
 
     // Which way the track runs at a place.
     static Vec3 track_at(const Crossings &line, Vec3 at) {
@@ -3210,10 +3740,8 @@ struct Signals {
     void put_out(uint64_t gate) {
         const auto of = [&](const auto &one) { return one.gate == gate || !gate; };
         auto &wanted = vise_link::wanted_objects;
-        auto &sights = vise_link::sights;
         posts.erase(std::remove_if(posts.begin(), posts.end(), of), posts.end());
         wanted.erase(std::remove_if(wanted.begin(), wanted.end(), of), wanted.end());
-        sights.erase(std::remove_if(sights.begin(), sights.end(), of), sights.end());
     }
 
     // Where a place is in the picture. False outside it.
@@ -3226,74 +3754,53 @@ struct Signals {
         return there && std::isfinite(x) && std::isfinite(y);
     }
 
-    // The lamps of one gate that are on now, as the camera sees them.
-    static void light(const Post &post, Vec3 foot, Vec3 across, float turn, Vec3 eye, std::vector<glow::Spot> &out) {
-        auto &sights = vise_link::sights;
-        const Vec3 middle = foot + Vec3{0, 0, lamp_height};
-        auto sight = std::find_if(sights.begin(), sights.end(), [&](const auto &s) { return s.gate == post.gate; });
-        if (sight == sights.end()) {
-            sights.push_back({post.gate, middle, false});
+    // How bright each of the two lamps of a side is, 0 to 1. They take turns, and like any bulb they need a moment to light up and go out.
+    static float bright(float since, bool first) {
+        constexpr float warm = .1f, cool = .16f;
+        const float t = std::fmod(since + (first ? 0 : .5f), 1.f);
+        return t < .5f ? std::min(1.f, t / warm) : std::max(0.f, 1 - (t - .5f) / cool);
+    }
+
+    // By day it takes more light to see that a lamp is lit.
+    float strength = 9, hour_in = 0;
+    void look_at_clock(float dt) {
+        if ((hour_in -= dt) > 0)
             return;
-        }
-        const float far = length(eye - middle);
-        sight->to = middle;
-        if (!sight->clear || far >= 220)
-            return;
-        const Vec3 road{-across.y, across.x, 0};
-        for (const float face : {1.f, -1.f}) {
-            const Vec3 at = middle + Vec3{road.x * face * lamp_out + across.x * turn * lamp_side,
-                                          road.y * face * lamp_out + across.y * turn * lamp_side, 0};
-            const Vec3 d = eye - at;
-            const float seen = (d.x * road.x + d.y * road.y) * face / std::max(.1f, length(d));  // 1 from straight ahead
-            float x, y, top_x, top_y;
-            if (seen < .05f || !on_screen(at, x, y) || !on_screen(at + Vec3{0, 0, lens}, top_x, top_y))
-                continue;
-            const float size = std::fabs(top_y - y);
-            if (size < .25f)
-                out.push_back({x, y, size, std::min(1.f, .35f + seen * 1.5f) * std::min(1.f, (220 - far) / 60)});
+        hour_in = 5;
+        Cells out;
+        if (call(GET_CLOCK_HOURS, {}, out)) {
+            const int hour = int32_t(out[0]);
+            strength = hour >= 20 || hour < 6 ? 4 : hour >= 18 || hour < 8 ? 9 : 20;
         }
     }
 
-    static constexpr uint32_t rate = 44100, slot = 5;
-    static constexpr float reach = 120;  // how far the bell carries, in metres
-
-    // Two seconds with six strokes. The last ones fade into the start, so it can be played again and again.
-    static const std::vector<float> &bell() {
-        static const std::vector<float> sound = [] {
-            std::vector<float> out(rate * 2);
-            constexpr struct { float pitch, loud, fade; } parts[] = {
-                {880, .30f, 5}, {1396, .24f, 7}, {2093, .20f, 9}, {2790, .12f, 13}, {4310, .08f, 22}};
-            for (size_t stroke = 0; stroke < 6; ++stroke)
-                for (size_t i = 0; i < rate; ++i) {
-                    const float t = float(i) / rate;
-                    float v = 0;
-                    for (const auto &part : parts)
-                        v += part.loud * std::exp(-part.fade * t) * std::sin(6.2831853f * part.pitch * t);
-                    out[(stroke * out.size() / 6 + i) % out.size()] += v * std::min(1.f, t * 1000) * .6f;
-                }
-            for (float &v : out)
-                v = std::max(-1.f, std::min(1.f, v));
-            return out;
-        }();
-        return sound;
+    // A small light of the game right in front of each lens. It reaches the lens and its hood and no further, so the pole, the road and
+    // the other lamp stay dark. It is in the world: it stays on the lamp however the camera moves, and what is in front of the lamp hides it.
+    // Nothing is drawn over the picture for this. That was always a little behind the camera.
+    static constexpr float light_ahead = .16f, light_reach = .34f;
+    static void light(Vec3 foot, Vec3 across, float since, float strength) {
+        const Vec3 middle = foot + Vec3{0, 0, lamp_height}, road{-across.y, across.x, 0};
+        for (const float face : {1.f, -1.f})
+            for (const float turn : {1.f, -1.f}) {
+                const float power = bright(since, turn > 0), out = face * (lamp_out + light_ahead), side = turn * lamp_side;
+                if (power <= 0)
+                    continue;
+                const Vec3 at = middle + Vec3{road.x * out + across.x * side, road.y * out + across.y * side, 0};
+                call(DRAW_LIGHT_WITH_RANGE, {xy(at), pengvin::cell(at.z), 255, 18, 8, pengvin::cell(light_reach), pengvin::cell(strength * power)});
+            }
     }
 
     void step(Entity player, const Gates &gates, const Crossings &line, float dt) {
         since += dt;
         const Vec3 here = coords(player);
-        float nearest = 1e9f;
+        std::vector<Vec3> bells;
         const bool shine = flag(cfg_flashers);
         int lamps = 0;
         const bool search = (look_in -= dt) <= 0;
         if (search)
             look_in = .5f;
-        const float turn = std::fmod(since, 1.f) < .5f ? 1.f : -1.f;  // the two lamps of a side take turns
-        Cells seen_from;
-        const Vec3 eye = shine && call(GET_FINAL_RENDERED_CAM_COORD, {}, seen_from) ? vec(seen_from) : here;
-        const Entity inside = vehicle_of(player);
-        vise_link::sight_from = eye;
-        vise_link::sight_past = inside ? inside : player;
-        std::vector<glow::Spot> spots;
+        if (shine)
+            look_at_clock(dt);
         for (const Gates::Gate &gate : gates.gates) {
             auto post = std::find_if(posts.begin(), posts.end(), [&](const Post &p) { return p.gate == gate.id; });
             const bool known = post != posts.end();
@@ -3308,8 +3815,8 @@ struct Signals {
                 continue;
             }
             const float far = length(gate.at - here);
-            nearest = std::min(nearest, far);
-            if (!shine || far > 200 || ++lamps > 12)
+            bells.push_back(gate.at);
+            if (!shine || far > 200 || !has_lamps(gate.model) || ++lamps > 12)
                 continue;
             if (!known) {
                 const bool stands = length(gate.across) > .5f;
@@ -3323,50 +3830,83 @@ struct Signals {
             if (!lit)
                 logf("signals: the first warning light");
             const Vec3 across = post->across;
-            light(*post, gate.at, across, turn, eye, spots);
-            // What falls on the pole and the road.
-            const float side = turn * lamp_side;
-            const Vec3 at = gate.at + Vec3{across.x * side, across.y * side, lamp_height};
-            call(DRAW_LIGHT_WITH_RANGE, {xy(at), pengvin::cell(at.z), 255, 24, 12, pengvin::cell(5.f), pengvin::cell(25.f)});
+            light(gate.at, across, since, strength);
             if (!lit)
                 logf("signals: it was drawn");
             lit = true;
         }
-        if (!spots.empty() && !shone)
-            logf("signals: %zu lamps glow, the first at %.2f %.2f, %.4f high", spots.size(), spots[0].x, spots[0].y, spots[0].size);
-        shone |= !spots.empty();
-        glow::show(std::move(spots));
-        if ((listen_in -= dt) > 0)
-            return;
-        listen_in = .1f;
-        const auto &audio = pengvin::host->audio;
-        if (silent || !audio.clip_play_pcm || !audio.clip_set_volume || !audio.clip_is_playing || !audio.clip_stop)
-            return;
-        const float close = std::max(0.f, 1 - nearest / reach);
-        const float gain = float(number(cfg_bells)) / 100 * close * close;
-        if (gain <= 0)
-            return hush();
-        if (ringing && audio.clip_is_playing(audio.ctx, slot)) {
-            audio.clip_set_volume(audio.ctx, slot, gain);
-            return;
-        }
-        if (!audio.clip_play_pcm(audio.ctx, slot, rate, 1, bell().data(), bell().size(), gain)) {
-            logf("signals: the launcher does not play the bell");
-            silent = true;
-        } else if (!ringing) {
-            logf("signals: the bell rings, %.0f m away", nearest);
-            ringing = true;
-        }
+        bell.step(bells, player, float(number(cfg_bells)) / 100, dt);
     }
     void end() {
         put_out(0);
-        glow::show({});
-        hush();
+        bell.hush();
     }
-    void hush() {
-        if (ringing)
+};
+
+// The metro has no whistle of the game's, so this is a horn of its own: three notes at once, for as long as the key is held.
+struct Horn {
+    static constexpr uint32_t rate = 44100, slot = 6;
+    static constexpr float longest = 8;  // seconds
+    bool sounding = false, silent = false;
+    float fade = 0;  // seconds since the key was let go
+    Pause pause;     // the launcher would play on in the pause menu
+
+    static const std::vector<float> &sound() {
+        static const std::vector<float> made = [] {
+            // Whole numbers of waves in a second, so that second can be put after itself.
+            std::vector<float> second(rate), out(size_t(rate * longest));
+            constexpr int notes[] = {277, 349, 415};
+            constexpr float parts[] = {.7f, 1, .8f, .55f, .4f, .28f, .18f, .1f};
+            for (const int note : notes)
+                for (size_t part = 0; part < std::size(parts); ++part) {
+                    // Each wave from the two before it: much quicker than asking for every sine.
+                    const double step = 6.283185307179586 * note * double(part + 1) / rate, twice = 2 * std::cos(step);
+                    double before = -std::sin(step), now = 0;
+                    for (float &v : second) {
+                        v += float(now) * parts[part];
+                        before = std::exchange(now, twice * now - before);
+                    }
+                }
+            float loudest = 0;
+            for (const float v : second)
+                loudest = std::max(loudest, std::fabs(v));
+            for (size_t i = 0; i < out.size(); ++i) {
+                const float in = std::min(1.f, float(i) / rate / .07f), end = std::min(1.f, float(out.size() - i) / rate / .15f);
+                out[i] = second[i % rate] / loudest * in * end;
+            }
+            return out;
+        }();
+        return made;
+    }
+    // Says whether it can be heard at all.
+    bool step(bool held, bool pressed, float dt) {
+        const auto &audio = pengvin::host->audio;
+        const float gain = float(number(cfg_horn)) / 100;
+        if (silent || !audio.clip_play_pcm || !audio.clip_set_volume || !audio.clip_stop)
+            return false;
+        if (pause.step(dt)) {  // a key still held afterwards has to be pressed again
+            end();
+            return true;
+        }
+        if (pressed && gain > 0) {
+            if (!audio.clip_play_pcm(audio.ctx, slot, rate, 1, sound().data(), sound().size(), gain)) {
+                logf("horn: the launcher does not play it");
+                silent = true;
+                return false;
+            }
+            sounding = true;
+            fade = 0;
+        } else if (sounding && !held) {  // it dies away, or it would end with a click
+            if ((fade += dt) >= .15f)
+                end();
+            else
+                audio.clip_set_volume(audio.ctx, slot, gain * (1 - fade / .15f));
+        }
+        return true;
+    }
+    void end() {
+        if (std::exchange(sounding, false))
             pengvin::host->audio.clip_stop(pengvin::host->audio.ctx, slot);
-        ringing = false;
     }
 };
 
@@ -3403,11 +3943,6 @@ struct Heading {
     std::vector<depot::Spot3> places;
 } heading_to;
 double seconds_since_hud = 1e9;  // since the driver last saw the cab display
-// How far the place to stop at is, from the stop marker.
-struct StopNear {
-    bool here = false, couple = false, there = false, past = false;
-    float left = 0;
-} stop_near;
 
 const char *station_at(float x, float y);
 void show_way(const depot::Guide &g);
@@ -3419,13 +3954,20 @@ struct Alarm {
 };
 
 void hud(const Motion &motion, float real_speed, const Controls &c, float top, const Alarm &alarm, const Job &job) {
-    const depot::Guide g = depot::guide(heading_to.places, heading_to.to, station_at);
+    depot::Guide g = depot::guide(heading_to.places, heading_to.to, station_at);
+    if (Job::runs_empty() && heading_to.places.empty())  // in the depot: the way to the next station is of no use there
+        g.marks.clear();
     show_way(g);
+    // Over the limit by more than a little, the minute is not paid.
+    const float brakes = std::max(float(number(cfg_brakes)), .3f);
+    const speed_limits::Now limit = flag(cfg_limits) ? depot::speed_limit(flag(cfg_metric), real_speed, brakes) : speed_limits::Now{};
+    speeding = limit.limit >= 0 && real_speed > limit.limit + 2.3f;
     if (!flag(cfg_hud))
         return;
     ui::Cab p;
     p.metric = flag(cfg_metric);
-    p.speed = real_speed, p.top = top, p.limit = alarm.corner;
+    p.speed = real_speed, p.top = top, p.limit = limit.limit >= 0 ? limit.limit : alarm.corner;
+    p.next_limit = limit.next, p.next_limit_far = limit.next_far, p.slow_down = limit.slow_down;
     p.power = c.power, p.brake = c.emergency ? 1 : c.brake;
     p.state = !alarm.state.empty() ? alarm.state
               : c.emergency        ? "EMERGENCY BRAKE"
@@ -3436,10 +3978,11 @@ void hud(const Motion &motion, float real_speed, const Controls &c, float top, c
                                    : "ROLLING";
     p.state_tone = !alarm.state.empty() ? ui::Tone::ALARM : c.emergency ? ui::Tone::WARN : ui::Tone::PLAIN;
     p.job = flag(cfg_job);
-    p.pay = job.shown(), p.riders = Job::riders.size();
+    p.pay = job.shown(), p.riders = Job::riders.size(), p.out_of_service = p.job && Job::out;
 
     if (!heading_to.to.empty())
-        p.to = heading_to.to + (g.goal_behind ? " (behind you)" : ""), p.to_far = g.goal_far;
+        p.to = heading_to.to + (g.goal_behind ? " (behind you)" : Job::runs_empty() && !heading_to.places.empty() && g.goal_far < 0 ? " (no known way)" : ""),
+        p.to_far = g.goal_far;
     else if (!g.station.empty())
         p.to = g.station, p.to_far = g.station_far;
     p.switch_far = g.switch_far;
@@ -3451,8 +3994,10 @@ void hud(const Motion &motion, float real_speed, const Controls &c, float top, c
     const depot::NextSignal signal = to_couple ? depot::NextSignal{} : depot::next_signal(p.metric);
     p.signal_far = signal.far, p.signal = ui::Aspect(signal.aspect), p.signal_says = signal.says;
 
+    p.boarding = station_stop.on, p.boarding_left = station_stop.left, p.may_leave = station_stop.ready && !signal.urgent;
+
     // The one thing that matters most now. Braking takes this far, with a moment to notice.
-    const float brakes = std::max(float(number(cfg_brakes)), .3f), stop_in = real_speed * 2 + real_speed * real_speed / (2 * brakes);
+    const float stop_in = real_speed * 2 + real_speed * real_speed / (2 * brakes);
     const auto warn = [&](const std::string &text, float far, ui::Tone tone) { p.warning = text, p.warning_far = far, p.warning_tone = tone; };
     const bool end_near = g.end_far >= 0 && real_speed > .3f && g.end_far < std::max(60.f, stop_in * 1.6f);
     const auto slow = [&] {
@@ -3467,7 +4012,9 @@ void hud(const Motion &motion, float real_speed, const Controls &c, float top, c
         warn("TRAIN AHEAD", g.train_far, ui::Tone::ALARM);
     else if (end_near && g.end_far < stop_in * 1.1f)
         warn("END OF TRACK", g.end_far, ui::Tone::ALARM);
-    else if (alarm.corner > 0)
+    else if (speeding && p.job)  // the display itself shows the limits, and when to slow down
+        warn("OVER THE LIMIT: NO PAY", -1, ui::Tone::WARN);
+    else if (limit.limit < 0 && alarm.corner > 0)
         warn(slow(), -1, ui::Tone::WARN);
     else if (stop_near.here)
         stop_near.there  ? warn(stop_near.couple ? "COUPLE HERE" : "STOP HERE", -1, ui::Tone::GOOD)
@@ -3645,7 +4192,10 @@ std::string metres(float m) {
     return text;
 }
 std::string count(size_t n) { return std::to_string(n) + (n == 1 ? " car" : " cars"); }
+bool muted = false;  // while cars are put back that the player left somewhere
 void say(const std::string &text) {
+    if (muted)
+        return logf("coupling: not said \"%s\"", text.c_str());
     logf("coupling: said \"%s\"", text.c_str());
     vise_link::say(text);
 }
@@ -3744,11 +4294,22 @@ Chain chain_of(Car car) {
     }
     return std::find(chain.begin(), chain.end(), car) != chain.end() ? chain : Chain{};
 }
+// A metro car. Each has an engine, and still a locomotive can pull them.
+bool hash_moved = false;  // the model was not where it should be: no locomotive for the metro then
+bool metro(Car car) {
+    return !hash_moved && has_engine(car) && peek<uint64_t>(peek<uintptr_t>(car + 0x20) + 0x60) == metro_model;
+}
+bool pulled(Car car) { return no_engine(car) || metro(car); }
+bool is_loco(Car car) { return has_engine(car) && !metro(car); }
 bool holds_car(const Chain &chain, Car car) { return std::find(chain.begin(), chain.end(), car) != chain.end(); }
 bool is_cars(const Chain &chain) { return !chain.empty() && std::all_of(chain.begin(), chain.end(), no_engine); }
 bool is_led(const Chain &chain) {
-    return chain.size() > 1 && has_engine(chain[0]) && std::all_of(chain.begin() + 1, chain.end(), no_engine);
+    return chain.size() > 1 && is_loco(chain[0]) && std::all_of(chain.begin() + 1, chain.end(), pulled);
 }
+// Cars that a locomotive can be coupled to: without one of their own.
+bool is_loose(const Chain &chain) { return !chain.empty() && std::all_of(chain.begin(), chain.end(), pulled); }
+bool has_metro(const Chain &chain) { return std::any_of(chain.begin(), chain.end(), metro); }
+bool all_metro(const Chain &chain) { return !chain.empty() && std::all_of(chain.begin(), chain.end(), metro); }
 void log_chain(const char *when, const Chain &chain) {
     std::string text;
     for (Car c : chain) {
@@ -3804,6 +4365,10 @@ bool look_at(Entity e, Near &n) {
         !(high[1] > 1 && high[1] < 40 && low[1] < -1 && low[1] > -40))
         return false;
     n = {e, car_of(e), coords(e), turned({0, 1, 0}, heading(e)), high[1], -low[1], std::fabs(speed_of(e))};
+    if (n.car && model == metro_model && !hash_moved && !metro(n.car)) {
+        logf("coupling: a metro car does not look like one in the game's memory, type %u, so it stays without a locomotive", type_of(n.car));
+        hash_moved = true;
+    }
     return n.car && car_record(n.car);
 }
 std::vector<Near> around;
@@ -3854,7 +4419,7 @@ void look_at_joints(Vec3 here, float &least, Chance &best) {
         if (!rest)
             continue;
         const Chain chain = chain_of(front.car);
-        if (!is_led(chain) && !is_cars(chain))
+        if ((!is_led(chain) && !is_loose(chain)) || (metro(front.car) && metro(rest->car)))
             continue;
         const Between b = between(front, *rest);
         const float away = length(b.middle - here);
@@ -3862,11 +4427,12 @@ void look_at_joints(Vec3 here, float &least, Chance &best) {
             continue;
         least = away;
         const size_t before = size_t(std::find(chain.begin(), chain.end(), front.car) - chain.begin()) + 1;
-        best = {Chance::UNCOUPLE, front, *rest, b, chain.size() - before, before, has_engine(chain[0]), away < reach, false};
+        best = {Chance::UNCOUPLE, front, *rest, b, chain.size() - before, before, is_loco(chain[0]), away < reach, false};
     }
 }
 // On foot, the coupling closest to the player. While driving, the cars in line with that car: a lone locomotive, or the
 // last car of a train. The game couples cars only behind the last one, never in front of a locomotive that has cars.
+bool parked(const Chain &chain);
 Chance look_for(Vec3 here, Car driven) {
     Chance best;
     float least = driven ? 40 : 25;
@@ -3876,15 +4442,16 @@ Chance look_for(Vec3 here, Car driven) {
         if (driven && end.car != driven)
             continue;
         const Chain chain = chain_of(end.car);
-        const bool alone = chain.size() == 1 && has_engine(end.car);
+        const bool alone = chain.size() == 1 && is_loco(end.car);
         if (!alone && !(is_led(chain) && chain.back() == end.car))
             continue;
         const Near *inner = alone ? nullptr : near_one(chain[chain.size() - 2]);
         for (const Near &car : around) {
-            if (!no_engine(car.car))
+            if (!pulled(car.car))
                 continue;
             const Chain cars = chain_of(car.car);
-            if (!is_cars(cars) || (car.car != cars.front() && car.car != cars.back()))
+            // Of the metro trains only one that the player has parked, not one that the game drives.
+            if (!is_loose(cars) || (has_metro(cars) && !parked(cars)) || (car.car != cars.front() && car.car != cars.back()))
                 continue;
             const Between b = between(end, car);
             const float away = driven ? b.gap : length(b.middle - here);
@@ -3974,7 +4541,18 @@ bool within(const Hold &h, Vec3 here, float metres) {
 void hold_anew(Entity handle) {
     const Chain chain = chain_of(car_of(handle));
     drop([&](const Hold &h) { return holds_car(chain, car_of(h.handle)); });
-    hold(handle, is_cars(chain), chain.size() == 1 && has_engine(chain[0]));
+    hold(handle, is_loose(chain), chain.size() == 1 && is_loco(chain[0]));
+}
+// Whether the train of this car stays where the player leaves it, with own track on: one they spawned, or that has such cars.
+bool stays(Entity car) {
+    if (!on || !flag(cfg_keep) || !depot::own_track())
+        return false;
+    const std::vector<depot::Id> train = depot::train_of({car.a, car.b});
+    return std::any_of(train.begin(), train.end(), depot::spawned);
+}
+// Whether these cars wait until a locomotive comes for them.
+bool parked(const Chain &chain) {
+    return std::any_of(holds.begin(), holds.end(), [&](const Hold &h) { return h.cars && holds_car(chain, car_of(h.handle)); });
 }
 void keep_still(Vec3 here) {
     for (size_t i = 0; i < holds.size();) {
@@ -3991,7 +4569,7 @@ void keep_still(Vec3 here) {
             logf("coupling: %s is gone", h.cars ? "one of the cars" : "the train");
             return true;
         }
-        if (h.driven || h.cars || h.alone || within(h, here, 60))
+        if (h.driven || h.cars || h.alone || within(h, here, 60) || stays(h.handle))
             return false;
         logf("coupling: the game drives the train again");
         call(SET_TRAIN_CRUISE_SPEED, {h.handle.a, h.handle.b, pengvin::cell(10.f)});
@@ -4000,7 +4578,7 @@ void keep_still(Vec3 here) {
     for (const Hold &h : holds) {
         if (h.driven)
             continue;
-        if (!h.cars)
+        if (!h.cars || std::any_of(h.train.begin(), h.train.end(), has_engine))  // metro cars would drive off
             call(SET_TRAIN_CRUISE_SPEED, {h.handle.a, h.handle.b, pengvin::cell(0.f)});
         call(SET_TRAIN_SPEED, {h.handle.a, h.handle.b, pengvin::cell(0.f)});
     }
@@ -4019,7 +4597,7 @@ bool joined_by_itself(Car driven_car = 0) {
         if (!h.cars)
             continue;
         const Chain chain = chain_of(car_of(h.handle));
-        if (std::none_of(chain.begin(), chain.end(), has_engine))
+        if (std::none_of(chain.begin(), chain.end(), is_loco))
             continue;
         log_chain("coupled by the game itself", chain);
         bool driven = driven_car && holds_car(chain, driven_car);
@@ -4067,7 +4645,7 @@ void stop(Entity e) {
 
 void do_uncouple(const Chance &c) {
     const Chain before = chain_of(c.loco.car);
-    if (before.size() != c.before + c.cars || !(is_led(before) || is_cars(before)) || before[c.before - 1] != c.loco.car ||
+    if (before.size() != c.before + c.cars || !(is_led(before) || is_loose(before)) || before[c.before - 1] != c.loco.car ||
         before[c.before] != c.car.car)
         return say("The train changed just now. Try again");
     log_chain("before uncoupling", before);
@@ -4077,9 +4655,13 @@ void do_uncouple(const Chance &c) {
         return;
     Way::last = {};  // each half is another train now
     const Chain front = chain_of(c.loco.car), rest = chain_of(c.car.car);
+    if (has_metro(rest))  // by its own engines it would drive off
+        stop(c.car.handle);
     log_chain("the first half", front);
     log_chain("the cars", rest);
-    if (front.size() != c.before || rest.size() != c.cars || front.back() != c.loco.car || !is_cars(rest))
+    if (!train_record(c.car.car))
+        logf("coupling: the cars have no record of a train of their own");
+    if (front.size() != c.before || rest.size() != c.cars || front.back() != c.loco.car || !is_loose(rest))
         return say("The game did not split the train as expected. The log says more");
     // The train may have been held by a car of either half.
     drop([&](const Hold &h) { return holds_car(before, car_of(h.handle)); });
@@ -4096,6 +4678,31 @@ void do_uncouple(const Chance &c) {
             (front.size() == 2 ? " stays" : " stay") + " with the locomotive");
 }
 
+// The game couples only cars without an engine behind a train. It asks each car for its kind once more as it does so, and
+// nowhere keeps the answer. So while it couples metro cars they pass for cars without one, and are themselves again right after.
+struct Disguise {
+    std::vector<std::pair<Car, uint8_t>> was;
+    bool good = true;
+    static bool set(Car car, uint8_t type) { return pengvin::host->memory.write(car + 0xFA, &type, 1) && type_of(car) == type; }
+    explicit Disguise(const Chain &cars) {
+        for (Car c : cars)
+            if (good && metro(c)) {
+                was.push_back({c, type_of(c)});
+                good = set(c, 12);
+            }
+    }
+    bool end() {
+        bool back = true;
+        for (const auto &[car, type] : was)
+            back &= set(car, type);
+        was.clear();
+        return back;
+    }
+    ~Disguise() { end(); }
+    Disguise(const Disguise &) = delete;
+    Disguise &operator=(const Disguise &) = delete;
+};
+
 bool swapped = false;  // the locomotive's ends were swapped while the player drives it: speeds above zero go the other way now
 
 // From the cab the train stays in the player's hands, otherwise it waits for them. Says whether they are coupled.
@@ -4107,8 +4714,8 @@ bool do_couple(const Chance &c, bool from_cab) {
     };
     const Car last = c.loco.car, end = c.car.car;
     const Chain ours = chain_of(last), cars = chain_of(end);
-    const bool alone = ours.size() == 1 && has_engine(last);
-    if (!(alone || (is_led(ours) && ours.back() == last)) || !is_cars(cars) || (end != cars.front() && end != cars.back()))
+    const bool alone = ours.size() == 1 && is_loco(last);
+    if (!(alone || (is_led(ours) && ours.back() == last)) || !is_loose(cars) || (end != cars.front() && end != cars.back()))
         return no("The train or the cars changed just now. Try again");
     if (ours.size() + cars.size() > longest)
         return no("A train can have no more than " + std::to_string(longest) + " cars");
@@ -4138,8 +4745,25 @@ bool do_couple(const Chance &c, bool from_cab) {
         if (!change(forget, {reinterpret_cast<uint64_t>(pair)}))
             return false;
     pair[0] = end, pair[1] = last;
-    if (!change(couple, {reinterpret_cast<uint64_t>(pair)}))
-        return false;
+    if (has_metro(cars)) {
+        const uint8_t mine = peek<uint8_t>(train_record(ours[0]) + 0x28), theirs = peek<uint8_t>(train_record(cars[0]) + 0x28);
+        logf("coupling: metro cars, the trains say %02x and %02x", mine, theirs);
+        if (!(mine & 1) || !(theirs & 1))  // the game would refuse
+            return no("The game does not let this metro be coupled. The log says more");
+        call(SET_TRAIN_CRUISE_SPEED, {c.car.handle.a, c.car.handle.b, pengvin::cell(0.f)});
+    }
+    {
+        Disguise disguise(cars);
+        const bool ok = disguise.good && change(couple, {reinterpret_cast<uint64_t>(pair)});
+        if (!disguise.end()) {
+            logf("coupling: FAILED, a metro car did not get its engine back");
+            on = false, broken = true;
+            say("A step failed inside the game, so coupling is off. Restart the game without saving");
+            return false;
+        }
+        if (!ok)
+            return has_metro(cars) && no("The metro could not be coupled. The log says more");
+    }
     const Chain whole = chain_of(last);
     log_chain("after coupling", whole);
     if (whole.size() != ours.size() + cars.size() || !std::equal(ours.begin(), ours.end(), whole.begin()) || whole[ours.size()] != end)
@@ -4160,18 +4784,75 @@ bool do_couple(const Chance &c, bool from_cab) {
     return true;
 }
 
+// ---- for the cars that are put back where the player left them
+
+void let_go(Entity car) {
+    const Chain chain = chain_of(car_of(car));
+    drop([&](const Hold &h) { return holds_car(chain, car_of(h.handle)); });
+}
+bool split_behind(Entity car) {
+    const Chain before = chain_of(car_of(car));
+    const auto at = std::find(before.begin(), before.end(), car_of(car));
+    if (before.empty() || at == before.end() || at + 1 == before.end())
+        return false;
+    const Car next = *(at + 1);
+    let_go(car);
+    stop(car);
+    return change(uncouple, {*at, 0}) && neighbour(car_of(car), true) == 0 && neighbour(next, false) == 0;
+}
+bool join_behind(Entity last, Entity first) {
+    Chance c;
+    c.what = Chance::COUPLE;
+    if (!look_at(last, c.loco) || !look_at(first, c.car))
+        return false;
+    c.b = between(c.loco, c.car);
+    if (!c.b.in_line || c.b.gap > widest_gap * 1.5f) {
+        logf("coupling: no, the gap is %.2f m, %s", double(c.b.gap), c.b.in_line ? "in line" : "not in line");
+        return false;
+    }
+    muted = true;
+    const bool good = do_couple(c, false);
+    muted = false;
+    return good;
+}
+// They stand still from now on, until someone comes for them.
+void park(Entity car) {
+    const Chain chain = chain_of(car_of(car));
+    if (chain.empty())
+        return;
+    let_go(car);
+    stop(car);
+    hold(car, is_loose(chain), chain.size() == 1 && is_loco(chain[0]));
+}
+bool left_by_player(Entity car) {
+    if (!on)
+        return false;
+    const Chain chain = chain_of(car_of(car));
+    return std::any_of(holds.begin(), holds.end(), [&](const Hold &h) { return (h.cars || h.alone) && holds_car(chain, car_of(h.handle)); });
+}
+
 // ---- every frame
 
 void show(const std::string &text, bool key) {
     if (text.empty())
         return;
-    uint8_t name[48];
-    const auto &ext = pengvin::host->actions_ext;
-    const size_t len = key && action && ext.format_binding ? ext.format_binding(ext.ctx, action, name, sizeof name) : 0;
-    ui::prompt(!key ? "" : len && len <= sizeof name ? std::string(reinterpret_cast<const char *>(name), len) : "U", text, true);
+    ui::prompt(key ? depot::key_text(action, "U") : "", text, true);
 }
 
 double since = 1;  // seconds since the last look
+Entity mine;       // a car of the train that was driven last
+// The metro that the player drove here, if they stand beside it. It can be parked, for a locomotive to be coupled to it.
+Entity metro_beside(Vec3 here) {
+    if (!exists(mine) || !is_metro(mine))
+        return {};
+    const Chain chain = chain_of(car_of(mine));
+    if (!all_metro(chain))
+        return {};
+    for (const Near &n : around)
+        if (holds_car(chain, n.car) && n.speed < standing && (length(n.end(true) - here) < 12 || length(n.end(false) - here) < 12))
+            return n.handle;
+    return {};
+}
 std::string prompt, note;     // with the key in front, and without
 float gap_was = 0;            // while driving towards cars
 bool closing_in = false;
@@ -4241,6 +4922,25 @@ void on_foot(Entity player) {
         note = metres(space(now.b)) + " between them. Bring the " + (now.before == 1 ? "locomotive" : "train") + " within " + metres(widest_gap);
     if (!prompt.empty() && !waits(now.loco.handle))
         hold_anew(now.loco.handle);
+    if (const Entity here_is = prompt.empty() ? metro_beside(here) : Entity{}) {
+        const Chain chain = chain_of(car_of(here_is));
+        if (parked(chain)) {
+            if (note.empty())
+                note = "Parked. Bring a locomotive to couple to it, or press T to drive it";
+        } else {
+            if (!waits(here_is))  // it does not leave while the player is beside it
+                hold(here_is, false, false);
+            if (press) {
+                drop([&](const Hold &h) { return holds_car(chain, car_of(h.handle)); });
+                hold(here_is, true, false);
+                quiet = 1;
+                since = 1;
+                return say("The metro is parked and waits here. A locomotive can be coupled to it now");
+            }
+            note.clear();
+            prompt = "Park the metro, to couple a locomotive to it";
+        }
+    }
     if (!press)
         return;
     if (prompt.empty()) {
@@ -4269,8 +4969,10 @@ void board(Entity car) {
     swapped = false;
     if (!on)
         return;
+    mine = car;
     const Chain chain = chain_of(car_of(car));
-    drop([&](const Hold &h) { return !h.cars && !h.alone && holds_car(chain, car_of(h.handle)); });
+    // A metro is not parked any more once it is driven.
+    drop([&](const Hold &h) { return ((!h.cars && !h.alone) || all_metro(chain)) && holds_car(chain, car_of(h.handle)); });
     for (Hold &h : holds)
         h.driven = holds_car(chain, car_of(h.handle));
 }
@@ -4295,7 +4997,7 @@ bool cars_in_front(const Chain &chain) {
     const Near *loco = near_one(chain[0]), *inner = near_one(chain[1]);
     return loco && inner && std::any_of(around.begin(), around.end(), [&](const Near &car) {
         const Between b = between(*loco, car);
-        return b.in_line && b.gap < widest_gap && dot(inner->at - loco->at, car.at - loco->at) < 0 && is_cars(chain_of(car.car));
+        return b.in_line && b.gap < widest_gap && dot(inner->at - loco->at, car.at - loco->at) < 0 && is_loose(chain_of(car.car));
     });
 }
 
@@ -4337,7 +5039,7 @@ bool aboard(Entity player, Entity car, const std::vector<Entity> &cars) {
         if (joined_by_itself(driven))
             return true;
         const Chain chain = chain_of(driven);
-        const bool alone = chain.size() == 1 && has_engine(driven);
+        const bool alone = chain.size() == 1 && is_loco(driven);
         Entity last;
         if (is_led(chain))
             for (const Entity &c : cars)
@@ -4414,13 +5116,14 @@ struct Goal {
     bool couple = false;
     Vec3 front{};  // where the end of the train that comes first has to be, if the marker is for the other end
     bool rear = false;
+    bool station = false;
+    Vec3 middle{};  // at a station, where the middle of the passenger cars has to be
 };
 // One end of the player's train.
 struct End {
     Vec3 at, out;
 };
-constexpr uint64_t sight_id = ~0ull;  // among those of the crossing lamps
-constexpr float seen_from = 400, on_the_spot = 4, wide = 2.4f, high = 5.6f;
+constexpr float seen_from = 400, on_the_spot = 4, wide = 1.6f, high = 5.2f;
 std::string told;  // for the line at the top
 
 // How far a place is ahead of the end of the train that comes to it first. Below 0 it is past it. False without an end.
@@ -4469,42 +5172,46 @@ std::vector<End> ends_of(const std::vector<Entity> &cars) {
     return ends;
 }
 
-// A band from a to b, that wide in the world along `side`, in pieces: a place outside the picture has no spot in it.
-void band(std::vector<world::Quad> &out, Vec3 a, Vec3 b, Vec3 side, int pieces, float least, uint32_t one, uint32_t other) {
-    const float aspect = world::aspect;
-    float x[4] = {}, y[4] = {};
-    bool had = false;
-    for (int i = 0; i <= pieces; ++i) {
-        const Vec3 at = a + (b - a) * (float(i) / float(pieces));
-        const bool there = Signals::on_screen(at - side * .5f, x[2], y[2]) && Signals::on_screen(at + side * .5f, x[3], y[3]);
-        if (there && had) {
-            const uint32_t colour = i % 2 ? one : other;
-            const float mx = (x[0] + x[1]) / 2, my = (y[0] + y[1]) / 2, nx = (x[2] + x[3]) / 2, ny = (y[2] + y[3]) / 2;
-            if (std::hypot((x[0] - x[1]) * aspect, y[0] - y[1]) < least)  // far away it stays thick enough to see
-                out.push_back(world::stroke(mx, my, nx, ny, least, aspect, colour));
-            else
-                out.push_back({{x[0], x[1], x[3], x[2]}, {y[0], y[1], y[3], y[2]}, colour});
-        }
-        had = there;
-        x[0] = x[2], y[0] = y[2], x[1] = x[3], y[1] = y[3];
-    }
+// A line from a to b in the world. A place outside the picture has no spot in it, so it is left out then.
+void line(std::vector<world::Quad> &out, Vec3 a, Vec3 b, float wide_, uint32_t rgb, float strength) {
+    float ax, ay, bx, by;
+    if (strength > 0 && Signals::on_screen(a, ax, ay) && Signals::on_screen(b, bx, by))
+        out.push_back(world::stroke(ax, ay, bx, by, wide_, world::aspect, rgb << 8 | uint32_t(215 * std::min(strength, 1.f))));
 }
 
-void draw(const Goal &goal, float far, uint32_t rgb, const std::string &text, bool in_sight) {
-    const float strength = in_sight ? 1.f : .4f;
-    const auto paint = [&](uint32_t colour, float a) { return colour << 8 | uint32_t(255 * a * strength); };
-    const Vec3 across{-goal.way.y, goal.way.x, 0}, up{0, 0, 1}, foot = goal.at;
-    const int pieces = far < 60 ? 8 : far < 150 ? 4 : 1;
-    const uint32_t light = paint(rgb, .92f), dark = pieces > 1 ? paint(0x181818, .85f) : light;
+// A round sign at the top of a pole that stands on the track, and a line across the rails at its foot. The pieces have the same
+// numbers every frame: 0 the sign with its label, 1 to 5 the pole from the bottom, 6 to 11 the line from left to right.
+void draw(const Goal &goal, float far, uint32_t rgb, const std::string &name, const std::string &left) {
+    constexpr int POLE = 5, LINE = 6;
+    constexpr float reach = .023f;  // of the sign, by the height of the view
+    const Vec3 across{-goal.way.y, goal.way.x, 0}, up{0, 0, 1}, foot = goal.at, top = foot + up * high;
     std::vector<world::Quad> shapes;
-    band(shapes, foot - across * wide, foot + across * wide, goal.way * .5f, 6, .001f, paint(rgb, .75f), paint(rgb, .75f));
-    for (const float side : {-1.f, 1.f})
-        band(shapes, foot + across * (wide * side), foot + across * (wide * side) + up * high, across * .3f, pieces, .004f, light, dark);
-    band(shapes, foot - across * (wide + .15f) + up * high, foot + across * (wide + .15f) + up * high, up * .6f, pieces, .006f, light, dark);
-    world::show(world::STOP_HERE, std::move(shapes));
+    const float head = sight::at(0, top);
     float x, y;
-    if (Signals::on_screen(foot + up * (high + .9f), x, y))
-        ui::label(x, y, text, rgb);
+    if (Signals::on_screen(top, x, y))
+        ui::stop_sign(x, y, name, left, goal.couple, rgb, head);
+    for (int i = 0; i < POLE; ++i) {
+        const Vec3 a = foot + up * (high * float(i) / POLE);
+        Vec3 b = foot + up * (high * float(i + 1) / POLE);
+        const float seen = sight::at(1 + i, (a + b) * .5f);
+        float ax, ay, bx, by;
+        if (!seen || !Signals::on_screen(a, ax, ay) || !Signals::on_screen(b, bx, by))
+            continue;
+        // Not behind the sign, which has the same size however far it is.
+        if (head > 0 && Signals::on_screen(top, x, y)) {
+            const float from = y + reach;
+            if (ay <= from)
+                continue;
+            if (by < from)
+                bx = ax + (bx - ax) * (from - ay) / (by - ay), by = from;
+        }
+        shapes.push_back(world::stroke(ax, ay, bx, by, .003f, world::aspect, rgb << 8 | uint32_t(215 * std::min(seen, 1.f))));
+    }
+    for (int i = 0; i < LINE; ++i) {
+        const auto place = [&](int k) { return foot + across * (wide * (2 * float(k) / LINE - 1)); };
+        line(shapes, place(i), place(i + 1), far < 30 ? .006f : .004f, rgb, sight::at(1 + POLE + i, (place(i) + place(i + 1)) * .5f + up * .15f));
+    }
+    world::show(world::STOP_HERE, std::move(shapes));
     if (far < 150) {
         const Vec3 lamp = foot + up * 3;
         call(DRAW_LIGHT_WITH_RANGE, {xy(lamp), pengvin::cell(lamp.z), rgb >> 16, rgb >> 8 & 255, rgb & 255, pengvin::cell(8.f), pengvin::cell(6.f)});
@@ -4525,38 +5232,52 @@ float length_of(const std::vector<Entity> &cars, const std::vector<End> &ends) {
     return train;
 }
 
-// The next station, with a train that has seats for passengers.
-std::optional<Goal> station(const std::vector<Entity> &cars, Entity in) {
-    if (!went || cars.empty() || std::none_of(cars.begin(), cars.end(), has_cabin))
+// The next station, with a train that has seats for passengers. Its passenger cars go to the middle of the platform, whatever
+// else is in the train.
+std::optional<Goal> station(std::vector<Entity> cars, Entity in) {
+    if (!went || std::none_of(cars.begin(), cars.end(), has_cabin))
         return {};
     const Vec3 way = turned({0, 1, 0}, heading(in)) * went;
-    // Of the first and last car, the one furthest back. The order of the cars tells it, also in a bend.
     const auto me_at = std::find(cars.begin(), cars.end(), in);
     if (me_at == cars.end())
         return {};
-    const size_t me_ = size_t(me_at - cars.begin());
-    bool first_leads = true;
+    // Which of the first and last car is the one furthest back. The order of the cars tells it, also in a bend.
     if (cars.size() > 1) {
+        const size_t me_ = size_t(me_at - cars.begin());
         const Vec3 d = me_ ? coords(cars[me_ - 1]) - coords(in) : coords(in) - coords(cars[1]);
-        first_leads = d.x * way.x + d.y * way.y > 0;
+        if (d.x * way.x + d.y * way.y < 0)
+            std::reverse(cars.begin(), cars.end());
     }
-    const std::vector<End> ends = ends_of(cars);
-    const End rear = ends[first_leads ? 1 : 0];
-    const float train = length_of(cars, ends);
+    // From here on the first car leads.
+    const auto first = std::find_if(cars.begin(), cars.end(), has_cabin);
+    const auto last = std::find_if(cars.rbegin(), cars.rend(), has_cabin).base();
+    const std::vector<Entity> part(first, last), rest(cars.begin(), last);
+    const auto ends = [&](const std::vector<Entity> &some) {  // the one that leads, then the rear
+        std::vector<End> e = ends_of(some);
+        if (some.size() == 1 && e[0].out.x * way.x + e[0].out.y * way.y < 0)
+            std::swap(e[0], e[1]);
+        return e;
+    };
+    const std::vector<End> part_ends = ends(part);
+    const float seats = length_of(part, part_ends), ahead = length_of(rest, ends(rest)) - seats;
+    const End rear = part_ends[1];
     depot::OnTrack p{rear.at.x, rear.at.y, rear.at.z, -rear.out.x, -rear.out.y};
     // The height of the rails, not of the middle of the car.
-    if (const float left = depot::next_stop(p, train); left > seen_from)
+    if (const float left = depot::next_stop(p, seats); left > seen_from)
         return {};
-    return Goal{{p.x, p.y, p.z}, {-p.way_x, -p.way_y, 0}, false};
+    Goal to;
+    to.station = true;
+    to.middle = Vec3{p.x, p.y, p.z} - Vec3{p.way_x, p.way_y, 0} * (seats / 2);
+    if (ahead > .5f && !depot::along(p, ahead))
+        return {};
+    to.at = {p.x, p.y, p.z}, to.way = {-p.way_x, -p.way_y, 0};
+    return to;
 }
 
 // Every frame. `wanted` says where the freight job wants the train, if it does.
 template <class Wanted> void frame(Entity player, double dt, Wanted wanted) {
     told.clear(), stop_near = {};
-    auto &sights = vise_link::sights;
-    const auto mine = [](const auto &s) { return s.gate == sight_id; };
     const auto stop = [&] {
-        sights.erase(std::remove_if(sights.begin(), sights.end(), mine), sights.end());
         goal.reset();
         world::show(world::STOP_HERE, {});
     };
@@ -4590,27 +5311,23 @@ template <class Wanted> void frame(Entity player, double dt, Wanted wanted) {
                 goal = Goal{{p.x, p.y, p.z}, {p.way_x, p.way_y, 0}, s.couple, {front.x, front.y, front.z}, rear};
         } else {
             goal = station(cars, in);
+            if (goal && (station_stop.over(goal->middle) || Job::runs_empty()))  // done there, or no stop is wanted
+                goal.reset();
         }
     }
     float left = 0;
     if (!goal || cars.empty() || !exists(cars.front()) || !exists(cars.back()) || !metres_left(ends_of(cars), *goal, left) ||
-        left > seen_from || left < -60) {
-        sights.erase(std::remove_if(sights.begin(), sights.end(), mine), sights.end());
+        left > seen_from || left < -60)
         return;
-    }
-    const Vec3 beam = goal->at + Vec3{0, 0, high};
     Cells seen;
     const Vec3 eye = call(GET_FINAL_RENDERED_CAM_COORD, {}, seen) ? vec(seen) : at;
-    vise_link::sight_from = eye, vise_link::sight_past = in;
-    auto sight = std::find_if(sights.begin(), sights.end(), mine);
-    if (sight == sights.end())
-        sight = sights.insert(sights.end(), {sight_id, beam, true});
-    sight->to = beam;
+    sight::look_from(eye, in);
     const float good = goal->couple ? coupling::widest_gap : on_the_spot;
     const bool there = std::fabs(left) <= good, past = left < -good;
-    stop_near = {true, goal->couple, there, past, left};
-    const std::string name = goal->couple ? "COUPLE HERE" : goal->rear ? "STOP REAR HERE" : "STOP HERE", far = coupling::metres(std::fabs(left));
-    draw(*goal, length(eye - goal->at), there ? 0x50F080 : past ? 0xFF5040 : 0xFFC030, there ? name : past ? "BACK UP  " + far : name + "  " + far, sight->clear);
+    stop_near = {true, goal->couple, there, past, left, goal->station};
+    const std::string name = goal->couple ? "COUPLE HERE" : goal->rear ? "STOP REAR HERE"
+                             : there && goal->station && station_stop.on ? ui::calm(station_stop.wait()) : "STOP HERE", far = coupling::metres(std::fabs(left));
+    draw(*goal, length(eye - goal->at), there ? 0x4CD07D : past ? 0xFF5A4A : 0xFFB52E, past && !there ? "BACK UP" : name, there ? "" : far);
     told = there ? "stop here" : past ? "too far, back up " + far : (goal->couple ? "cars in " : "stop in ") + far;
 }
 
@@ -4721,10 +5438,279 @@ std::string sections_in(const char *name) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
+// The trains and cars that stay where the player left them, and the saves: kept_trains.hpp with the game behind it.
+struct Kept {
+    keep::Keeper keeper;
+    bool away = false;  // the world may be another one: a save was loaded, or the game is starting
+    static std::vector<keep::State> now;  // for keep::occupied()
+
+    Kept(freight::Job &job_, freight::SideJob &side_, freight::JobLoco &loco_, freight::Waiting &waiting_)
+        : keeper(host()), job(job_), side(side_), loco(loco_), waiting(waiting_) {}
+
+    void tick(const freight::View &v) {
+        since += v.dt;
+        if (!begun && !(begun = begin()))
+            return;
+        if (std::exchange(away, false))
+            keeper.lost();
+        const bool wanted = flag(cfg_keep);
+        depot::keeping(wanted);
+        if (wanted && depot::own_track() && !depot::put_away() && since >= .9) {
+            freight::View all = v;
+            all.dt = since;
+            since = 0;
+            untouched.clear();
+            for (const freight::Chain &t : v.trains)
+                if (waiting.claims(t))
+                    for (const freight::Car &c : t)
+                        untouched.push_back(c.id);
+            keeper.tick(all);
+            now = keeper.all();
+        }
+        if ((unsaved += v.dt) > 5)
+            save_now();
+    }
+    // Every frame: what was chosen on the page with the saves, and own track that is about to go.
+    void menu(Entity player, double dt) {
+        sure_for -= dt;
+        if (!begun)
+            return;
+        if (depot::put_away()) {
+            waiting.take_all();
+            const depot::Id in = depot::driven();
+            loco.take_all({in.a, in.b});
+            keeper.put_away([](freight::P p) { return depot::on_own(p.x, p.y, p.z); });
+            now = keeper.all();
+            save_now();
+            depot::put_away_done();
+        }
+        const int slot = depot::save_slot();
+        const depot::Saves what = depot::saves_pressed();
+        if (slot != shown)
+            sure_for = 0;
+        if (what == depot::Saves::SAVE)
+            save(slot);
+        else if (what == depot::Saves::LOAD)
+            load(slot, player);
+        else if (what == depot::Saves::CLEAR)
+            clear();
+        if (slot == shown && what == depot::Saves::NOTHING)
+            return;
+        shown = slot;
+        std::string when;
+        const std::vector<keep::State> states = read(name(slot), &when);
+        depot::show_save(contents(states), when);
+    }
+
+private:
+    freight::Job &job;
+    freight::SideJob &side;
+    freight::JobLoco &loco;
+    freight::Waiting &waiting;
+    std::vector<freight::Id> untouched;
+    std::map<uint64_t, float> lengths;
+    std::string written;
+    double since = 0, unsaved = 0, sure_for = 0;
+    depot::Saves sure = depot::Saves::NOTHING;
+    int shown = -1;
+    bool begun = false;
+
+    static std::string folder() {
+        const auto &dir = pengvin::host->data_dir;
+        return std::string(reinterpret_cast<const char *>(dir.data), dir.len) + "/trains";
+    }
+    static std::string name(int slot) { return slot ? "save-" + std::to_string(slot) + ".txt" : "before-the-last-load.txt"; }
+    static std::vector<keep::State> read(const std::string &file, std::string *when = nullptr) {
+        namespace fs = std::filesystem;
+        const std::string path = folder() + "/" + file;
+        std::ifstream in(path);
+        if (!in)
+            return {};
+        const std::string text{std::istreambuf_iterator<char>(in), {}};
+        std::error_code bad;
+        if (const auto written_at = fs::last_write_time(path, bad); when && !bad) {
+            const auto ago = std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - written_at);
+            const time_t at = std::time(nullptr) - time_t(ago.count());
+            char day[32];
+            if (tm local; localtime_r(&at, &local) && strftime(day, sizeof day, "%b %e, %H:%M", &local))
+                *when = day;
+        }
+        return keep::from_text(text);
+    }
+    // Whole or not at all: a file that was cut off would lose what it had before.
+    static bool write(const std::string &file, const std::string &text) {
+        namespace fs = std::filesystem;
+        std::error_code bad;
+        fs::create_directories(folder(), bad);
+        const std::string path = folder() + "/" + file, part = path + ".part";
+        {
+            std::ofstream out(part, std::ios::trunc);
+            out << text;
+            if (!out.flush()) {
+                logf("kept: cannot write %s", part.c_str());
+                return false;
+            }
+        }
+        fs::rename(part, path, bad);
+        if (bad)
+            logf("kept: cannot write %s", path.c_str());
+        return !bad;
+    }
+    std::string contents(const std::vector<keep::State> &s) const {
+        return keep::about(s, [&](uint64_t model) { return keeper.is_engine(model); });
+    }
+    bool begin() {
+        std::vector<keep::Kind> kinds;
+        for (depot::TrainKind &k : depot::train_kinds())
+            kinds.push_back({k.name, std::move(k.cars)});
+        if (kinds.empty())
+            return false;
+        keeper.know(std::move(kinds));
+        const std::vector<keep::State> states = read("now.txt");
+        keeper.start(states);
+        now = keeper.all();
+        written = keep::to_text(now);
+        logf("kept: %s from the last time", contents(states).c_str());
+        return true;
+    }
+    void save_now() {
+        unsaved = 0;
+        if (std::string text = keep::to_text(keeper.all()); text != written && write("now.txt", text))
+            written = std::move(text);
+    }
+    bool certain(depot::Saves what) {
+        if (sure == what && sure_for > 0) {
+            sure_for = 0;
+            return true;
+        }
+        sure = what, sure_for = 6;
+        return false;
+    }
+    void save(int slot) {
+        if (!slot)
+            return depot::tell("this one is kept by itself. Choose a save from 1 to " + std::to_string(depot::save_slots));
+        const std::vector<keep::State> states = keeper.all();
+        if (states.empty())
+            return depot::tell("there is nothing to save. Trains you spawned count, and cars you uncoupled or moved, with own track on");
+        if (!read(name(slot)).empty() && !certain(depot::Saves::SAVE))
+            return depot::tell("save " + std::to_string(slot) + " has trains in it. Press Enter again to write over it");
+        depot::tell(write(name(slot), keep::to_text(states)) ? "saved: " + contents(states)
+                                                             : "the save could not be written. OffTheRails.log says more");
+    }
+    void load(int slot, Entity player) {
+        if (!flag(cfg_keep))
+            return depot::tell("turn on Remember trains and cars in the settings first");
+        if (!depot::own_track())
+            return depot::tell("turn on Own track first");
+        if (job.on() || side.on())
+            return depot::tell("end your freight run first");
+        const std::vector<keep::State> states = read(name(slot));
+        if (states.empty())
+            return depot::tell("this save is empty");
+        const std::string before = keep::to_text(keeper.all());
+        if (!keeper.load(states))
+            return;
+        now = keeper.all();
+        write(name(0), before);
+        save_now();
+        const Vec3 here = coords(player);
+        const keep::State *closest = nullptr;
+        float least = 1e9f;
+        for (const keep::State &s : states)
+            if (const float d = std::hypot(s.x - here.x, s.y - here.y) + (keeper.is_engine(s.cars[0].model) ? 0 : 1e6f); d < least)
+                least = d, closest = &s;
+        const float east = closest->x - here.x, north = closest->y - here.y;
+        static constexpr const char *ways[] = {"east", "north-east", "north", "north-west", "west", "south-west", "south", "south-east"};
+        const int way = int(std::lround(std::atan2(north, east) / 0.785398f)) & 7;
+        const float far = std::hypot(east, north);
+        depot::tell("loaded: " + contents(states) + ". The closest is " + (far < 40 ? "right here" : ui::far_text(far, flag(cfg_metric)) + " " + ways[way]) +
+                    ". They come once you are next to them");
+    }
+    void clear() {
+        const std::vector<keep::State> states = keeper.all();
+        if (states.empty())
+            return depot::tell("there is nothing to take away");
+        if (!certain(depot::Saves::CLEAR))
+            return depot::tell("this takes away " + contents(states) + ". Press Enter again if you are sure");
+        const std::string before = keep::to_text(states);
+        if (!keeper.load({}))
+            return;
+        now.clear();
+        write(name(0), before);
+        save_now();
+        depot::tell("all gone. The save before 1 still has them");
+    }
+
+    static std::vector<depot::Id> out_of(const std::vector<freight::Id> &ids) {
+        std::vector<depot::Id> all;
+        for (freight::Id i : ids)
+            all.push_back(out(i));
+        return all;
+    }
+    static Entity entity_of(freight::Id i) { return {i.a, i.b}; }
+    keep::Host host() {
+        keep::Host h;
+        h.make = [](uint32_t kind, const keep::Spot &s, float length) {
+            std::vector<freight::Id> ids;
+            for (depot::Id i : depot::make(kind, s.at.x, s.at.y, s.at.z, s.way_x, s.way_y, length))
+                ids.push_back({i.a, i.b});
+            return ids;
+        };
+        h.split = [](freight::Id i) { return coupling::split_behind(entity_of(i)); };
+        h.join = [](freight::Id last, freight::Id first) { return coupling::join_behind(entity_of(last), entity_of(first)); };
+        h.remove = [](const std::vector<freight::Id> &ids) {
+            for (freight::Id i : ids)
+                coupling::let_go(entity_of(i));
+            return depot::take_away(out_of(ids));
+        };
+        h.exists = [](freight::Id i) { return exists(entity_of(i)); };
+        h.car = [](freight::Id i) {
+            const Entity e = entity_of(i);
+            const Vec3 at = coords(e), way = turned({0, 1, 0}, heading(e));
+            return keep::Seen{model_of(e), {at.x, at.y, at.z}, way.x, way.y, speed_of(e), coupling::has_engine(coupling::car_of(e))};
+        };
+        h.chain = [](freight::Id i) {
+            std::vector<freight::Id> ids;
+            for (depot::Id c : depot::train_of(out(i)))
+                ids.push_back({c.a, c.b});
+            return ids;
+        };
+        h.ours = [](freight::Id i) {
+            const depot::Id driven = depot::driven();
+            return depot::spawned(out(i)) || (driven.a == i.a && driven.b == i.b && (i.a || i.b)) || coupling::left_by_player(entity_of(i));
+        };
+        h.taken = [this](freight::Id i) { return job.has(i) || side.has(i) || loco.has(i) || std::find(untouched.begin(), untouched.end(), i) != untouched.end(); };
+        h.deleted = [](freight::Id i) { return depot::deleted(out(i)); };
+        h.settle = [](const std::vector<freight::Id> &ids, bool) { coupling::park(entity_of(ids.front())); };
+        h.along = [](keep::Spot &s, float ahead) {
+            depot::OnTrack p{s.at.x, s.at.y, s.at.z, s.way_x, s.way_y};
+            if (!depot::along(p, ahead))
+                return false;
+            s = {{p.x, p.y, p.z}, p.way_x, p.way_y};
+            return true;
+        };
+        h.on_track = [](freight::P p) { return depot::on_track(p.x, p.y, p.z); };
+        h.length = [this](uint64_t model) {
+            const auto known = lengths.find(model);
+            if (known != lengths.end())
+                return known->second;
+            alignas(16) float low[4] = {}, high[4] = {};
+            if (!call(GET_MODEL_DIMENSIONS, {model, reinterpret_cast<uint64_t>(low), reinterpret_cast<uint64_t>(high)}) ||
+                !(high[1] - low[1] > 5 && high[1] - low[1] < 40))
+                return 20.f;  // not loaded yet
+            return lengths[model] = high[1] - low[1];
+        };
+        h.say = [](const std::string &text) { say(text); };
+        h.log = [](const std::string &text) { logf("%s", text.c_str()); };
+        return h;
+    }
+};
+std::vector<keep::State> Kept::now;
+
 // The driver has the rest in the cab.
-void show(const freight::Job &job, Vec3 here, bool driving) {
+void show(const std::string &goal, const std::string &late, Vec3 here, bool driving) {
     ui::Task t;
-    t.text = job.goal(), t.left = job.late();
+    t.text = goal, t.left = late;
     if (!driving) {
         if (marked)
             t.note = ui::far_text(std::hypot(goal_at.x - here.x, goal_at.y - here.y), flag(cfg_metric));
@@ -4734,87 +5720,293 @@ void show(const freight::Job &job, Vec3 here, bool driving) {
     ui::task(t);
 }
 
+// Other cars for a train of the timetable, which stands still meanwhile. Nobody holds any of it afterwards.
+bool shape(const depot::Shape &s) {
+    const auto of = [](depot::Id i) { return Entity{i.a, i.b}; };
+    const auto gone = [&](const std::vector<depot::Id> &cars) {
+        for (depot::Id i : cars)
+            coupling::let_go(of(i));
+        return depot::take_away(cars);
+    };
+    if (s.engine.a || s.engine.b) {
+        const bool good = exists(of(s.engine)) && exists(of(s.first)) && coupling::join_behind(of(s.engine), of(s.first));
+        coupling::let_go(of(s.engine));
+        return good;
+    }
+    if (s.keep < 2 || s.keep > s.cars.size() || !std::all_of(s.cars.begin(), s.cars.end(), [&](depot::Id i) { return exists(of(i)); }))
+        return false;
+    if (s.keep < s.cars.size() && (!coupling::split_behind(of(s.cars[s.keep - 1])) || !gone({s.cars.begin() + long(s.keep), s.cars.end()})))
+        return false;
+    return !s.drop_engine || (coupling::split_behind(of(s.cars[0])) && gone({s.cars[0]}));
+}
+
+// The closest place with a name, for where a side track is.
+std::string near_what(freight::P p) {
+    std::string name = "Balsero Railyard";
+    float least = std::hypot(p.x + 2150, p.y - 700);
+    for (const Station &s : stations)
+        if (const float far = std::hypot(s.x - p.x, s.y - p.y); far < least)
+            least = far, name = s.name;
+    return name;
+}
+// A locomotive has just taken cars that waited on a side track.
+void take(freight::SideJob &side, const freight::Waiting::Taken &t, const freight::Waiting &waiting, const freight::View &v) {
+    if (!flag(cfg_side_jobs) || !flag(cfg_job) || (duty::current && !duty::current().empty()))
+        return;
+    if (const int needs = career::rank_to_drive(career::freight); !career::allowed(needs))
+        return say(std::string("Freight jobs for these cars are for ranks from ") + career::name_of(needs) + ". You are " + career::standing());
+    side.start(t, waiting.sections(), v);
+}
+
+// A train that stays whole and waits for the player: for stock moves.
+std::vector<freight::Id> whole_train(const freight::Place &p, uint32_t kind) {
+    const std::vector<depot::Id> made = depot::make(kind, p.at.x, p.at.y, p.at.z, p.way_x, p.way_y);
+    if (made.empty())
+        return {};
+    const Entity front{made[0].a, made[0].b};
+    const coupling::Chain chain = coupling::chain_of(coupling::car_of(front));
+    if (chain.size() != made.size() || (!coupling::is_led(chain) && !coupling::all_metro(chain) && !(chain.size() == 1 && coupling::is_loco(chain[0])))) {
+        logf("freight: the new train did not come as expected, %zu of %zu cars", chain.size(), made.size());
+        depot::remove(made);
+        return {};
+    }
+    coupling::log_chain("the new train", chain);
+    coupling::let_go(front);
+    coupling::stop(front);
+    // A metro waits as one that the player parked, so a locomotive can take it. The others wait as a locomotive does.
+    coupling::hold(front, coupling::is_loose(chain), !coupling::is_loose(chain));
+    std::vector<freight::Id> ids;
+    for (depot::Id i : made)
+        ids.push_back({i.a, i.b});
+    return ids;
+}
+void scrap(const std::vector<freight::Id> &cars) {
+    std::vector<depot::Id> gone;
+    for (freight::Id c : cars)
+        if (exists(Entity{c.a, c.b}))
+            gone.push_back(out(c));
+    if (!gone.empty())
+        logf("freight: the new train is taken away, %s", depot::remove(gone) ? "all gone" : "NOT all gone");
+}
+// The locomotive for a job, when it is not needed any more. What is coupled to it stays.
+void scrap_loco(const std::vector<freight::Id> &locos) {
+    for (freight::Id l : locos) {
+        const std::vector<depot::Id> chain = depot::train_of(out(l));
+        const auto entity = [](depot::Id i) { return Entity{i.a, i.b}; };
+        bool free = true;
+        for (size_t i = 0; i + 1 < chain.size(); ++i)  // in front of it, and behind it
+            if ((chain[i].a == l.a && chain[i].b == l.b) || (chain[i + 1].a == l.a && chain[i + 1].b == l.b))
+                free = coupling::split_behind(entity(chain[i])) && free;
+        coupling::let_go(entity(out(l)));
+        logf("freight: the job's locomotive is %s", !free ? "left, it could not be uncoupled" : depot::take_away({out(l)}) ? "taken away" : "NOT gone");
+    }
+}
+// Why no freight job can start now, or empty.
+std::string why_no_job() {
+    if (!coupling::on)
+        return "Freight runs need coupling, which is off in this game version or after a failed step";
+    if (!flag(cfg_job))
+        return "Turn on Paid job in the settings first";
+    if (const int needs = career::rank_to_drive(career::freight); !career::allowed(needs))
+        return std::string("Freight runs are for ranks from ") + career::name_of(needs) + ". You are " + career::standing();
+    if (!depot::own_track())
+        return "Turn on Own track in the train menu first. Balsero Railyard and the dock are on it";
+    if (duty::current && !duty::current().empty())
+        return "Give back your timetable first";
+    return {};
+}
+// What the driver's office shows.
+void tell_office(const freight::SideJob &side, bool busy) {
+    duty::FreightOffer o;
+    if (const freight::SideJob::Service *s = busy ? nullptr : side.next()) {
+        o.type = freight::SideJob::name_of(s->type);
+        if (s->type == freight::SideJob::Type::RUN) {
+            const freight::Pay pay;
+            const auto worth = [](int dollars) { return std::to_string(int64_t(std::floor(dollars * career::raise() + .5))); };
+            o.load = "cars both ways", o.from = "Balsero Railyard", o.to = "the cargo dock and back";
+            o.pays = "$" + worth(pay.car) + " a car, and $" + worth(pay.on_time) + " more within " + std::to_string(int(pay.minutes)) + " min";
+        } else {
+            o.load = s->load, o.from = s->from, o.to = s->to.name, o.pays = side.pays(*s);
+        }
+        o.rank = career::rank_to_drive(career::freight);
+        o.why_not = why_no_job();
+    }
+    duty::freight = std::move(o);
+}
+
 void script(uintptr_t) try {
     freight::Host h;
     h.spawn = spawn;
     h.remove = remove;
     h.exists = [](freight::Id i) { return exists(Entity{i.a, i.b}); };
-    h.earn = [](int64_t dollars) { Job::add(dollars); };
+    h.earn = [](int64_t dollars) {
+        Job::add(dollars);
+        career::earn(double(dollars) / career::raise() * career::per_dollar);
+    };
+    h.raise = career::raise;
     h.say = say;
     h.mark = mark;
     h.log = [](const char *text) { logf("%s", text); };
     h.pick = [](int below) { return Job::pick(0, std::max(below, 1) - 1); };
+    h.roads = [](const std::vector<freight::P> &line) {
+        std::vector<std::array<float, 3>> points;
+        for (freight::P p : line)
+            points.push_back({p.x, p.y, p.z});
+        std::vector<freight::P> all;
+        for (const auto &r : depot::roads_across(points))
+            all.push_back({r[0], r[1], r[2]});
+        const size_t roads = all.size();
+        for (const Vec3 &g : Gates::known)  // a crossing gate stands beside the road
+            for (freight::P p : line)
+                if (freight::apart(p, {g.x, g.y, g.z}) < 9) {
+                    all.push_back(p);
+                    break;
+                }
+        static freight::P told;
+        if (!all.empty() && freight::apart(told, all[0]) > 1 && (told = all[0], true))
+            logf("waiting cars: a road crosses the track at %.0f %.0f, %zu by the roads and %zu by the gates, so none stand there", double(all[0].x), double(all[0].y),
+                 roads, all.size() - roads);
+        return all;
+    };
+    freight::JobLoco loco(h, {near_what, [](float metres) { return ui::far_text(metres, flag(cfg_metric)); },
+                              [](const freight::Place &p) { return whole_train(p, 0x98E510B0); }, scrap_loco,
+                              [](freight::Id i) { return depot::spawned(out(i)) || coupling::left_by_player({i.a, i.b}); }});
+    freight::JobLoco::Tracks loco_tracks;
+    h.mark = [&](const freight::P *at, const char *name) { loco.mark(at, name); };  // the locomotive comes first
+    h.hold = [&] { return loco.fetching(); };
     freight::Job job(h);
     freight::Waiting waiting(h);
+    freight::SideJob side(h, {near_what, [](float metres) { return ui::far_text(metres, flag(cfg_metric)); }, whole_train, scrap});
     double read_in = 0;
     freight::View seen;
+    Kept kept(job, side, loco, waiting);
     double since = 0;
+    Pause paused;
+    paused.who = "marker";
     do {
         const double dt = std::min(frame_time, .1);
         seconds_since_hud += dt;
         since += dt, said_ago += dt, asked_ago += dt;
         if (!player_ready)
+            kept.away = true;
+        // Every frame, whoever drives. The marker and the lamps are not part of the game's menus, and nor is all the rest. That
+        // goes by the clock, so that the driver keeps the display if the game plays on with the phone out.
+        sight::covered = paused.step(float(dt));
+        if (world::behind.exchange(paused.stands) != paused.stands)
+            logf("the display is %s", paused.stands ? "hidden, the game's clock stands" : "back");
+        if (!player_ready)
             continue;
         const Entity player = me();
         if (!exists(player))
             continue;
+        for (const depot::HandedOver &h : depot::handed_over()) {
+            if (coupling::on && exists({h.car.a, h.car.b}))
+                coupling::let_go({h.car.a, h.car.b});
+            kept.keeper.let_go({h.car.a, h.car.b}, {h.x, h.y, h.z});
+            Kept::now = kept.keeper.all();
+        }
+        depot::let_shape(coupling::on);
+        if (depot::Shape s; depot::shape_asked(s))
+            depot::shape_done(coupling::on && shape(s));
         if (!words.empty() && said_ago > 6) {
             vise_link::say(words.front());
             words.erase(words.begin());
             said_ago = 0;
         }
         std::vector<freight::P> places;
-        heading_to.to = job.heading(places);
+        heading_to.to = loco.fetching() ? loco.heading(places) : side.on() ? side.heading(places) : job.heading(places);
         heading_to.places.clear();
         for (freight::P p : places)
             heading_to.places.push_back({p.x, p.y, p.z});
-        if (pressed.exchange(false)) {
-            if (job.on()) {
-                if (asked_ago < 5) {
+        if (heading_to.to.empty() && Job::runs_empty() && flag(cfg_job)) {
+            heading_to.to = "Balsero Railyard";
+            if (const Entity in = vehicle_of(player); in && !Job::in_depot(coords(in)))
+                heading_to.places = Job::depot_places();
+        }
+        if (const bool key = pressed.exchange(false), office = duty::take_freight.exchange(false); key || office) {
+            if (job.on() || side.on()) {
+                if (!key) {
+                    say("You have a freight job already");
+                } else if (asked_ago < 5) {
                     words.clear();
                     job.stop("you ended it");
+                    side.stop("you ended it");
                 } else {
                     asked_ago = 0;
-                    say("Press the key again to end the freight run");
+                    say("Press the key again to end the freight job");
                 }
-            } else if (!coupling::on) {
-                say("Freight runs need coupling, which is off in this game version or after a failed step");
-            } else if (!flag(cfg_job)) {
-                say("Turn on Paid job in the settings first");
-            } else if (!depot::own_track()) {
-                say("Turn on Own track in the train menu first. The yard and the dock are on it");
+            } else if (const std::string why = why_no_job(); !why.empty()) {
+                say(why);
             } else {
-                job.start(freight::read_sections(sections_in("/marked-tracks.csv")));
+                side.keep_offer(seen, waiting.sections());  // there may be none yet
+                if (side.begin())
+                    job.start(freight::read_sections(sections_in("/marked-tracks.csv")));
             }
         }
         if (job.on() && !depot::own_track())
             job.stop("own track is off");
+        if (side.on() && (!depot::own_track() || depot::put_away()))
+            side.stop("own track is off");
         if (job.on() && !coupling::on)
             job.stop("coupling is off");
-        if (since >= (job.on() ? .25 : 1) && coupling::on) {  // without a job, only to take delivered cars away
+        if (side.on() && !coupling::on)
+            side.stop("coupling is off");
+        if (const bool needed = job.on() || (side.on() && !side.by_itself()); needed != loco.on()) {
+            if (needed)
+                loco.start(job.on() ? job.origin() : side.origin());
+            else
+                loco.stop();
+        }
+        if (since >= (job.on() || side.on() ? .25 : 1) && coupling::on) {  // without a job, only to take delivered cars away
             seen = look(player, since);
             job.tick(seen);
+            side.tick(seen);
             if ((read_in -= since) <= 0) {  // the menu changes them
                 read_in = 10;
                 std::vector<freight::Section> all = freight::read_sections(sections_in("/marked-tracks.csv"));
                 for (freight::Section &s : freight::read_sections(sections_in("/found-tracks.csv")))
                     all.push_back(std::move(s));
                 waiting.know(all);
+                loco_tracks = {{}, waiting.sections()};
+                for (const auto &[number, points] : depot::locomotive_tracks()) {
+                    freight::Section s{number, {}};
+                    for (const auto &p : points)
+                        s.line.push_back({p[0], p[1], p[2]});
+                    loco_tracks.stands.push_back(std::move(s));
+                }
             }
-            waiting.tick(seen, flag(cfg_waiting) && depot::own_track(), job.on());
+            kept.tick(seen);
+            freight::View with_kept = seen;
+            for (freight::Chain &t : kept.keeper.remembered())  // their place is not free
+                with_kept.trains.push_back(std::move(t));
+            waiting.tick(with_kept, flag(cfg_waiting) && depot::own_track(), job.on() || side.on());
+            for (const freight::Waiting::Taken &t : waiting.taken())
+                if (!job.on() && !side.on())
+                    take(side, t, waiting, with_kept);
+            with_kept.dt = since;
+            const depot::Id in = depot::driven();
+            loco.tick(with_kept, {in.a, in.b}, loco_tracks);
+            side.keep_offer(with_kept, waiting.sections());
+            tell_office(side, job.on() || side.on());
             since = 0;
         }
-        stop_marker::frame(player, dt, [&](freight::StopAt &s) { return job.on() && job.stop_at(seen, s); });
-        if (job.on())
-            show(job, coords(player), seconds_since_hud < .5);
+        duty::freight_on = job.on() || side.on();
+        kept.menu(player, dt);
+        stop_marker::frame(player, dt, [&](freight::StopAt &s) { return !loco.fetching() && (side.on() ? side.stop_at(s) : job.on() && job.stop_at(seen, s)); });
+        if (job.on() || side.on())
+            show(loco.fetching() ? loco.goal() : side.on() ? side.goal() : job.goal(), side.on() ? side.late() : job.late(), coords(player), seconds_since_hud < .5);
     } while (next_frame());
 } catch (...) {
+    world::behind = false;  // nobody is left to say when the menu closes
     pengvin::log("freight: the script ended with an uncaught C++ exception");
 }
 
 void on_key(uintptr_t, pengvin_action_id_t) { pressed = true; }
 
 }  // namespace freight_job
+}  // namespace
+void keep::occupied(std::vector<State> &all) { all = freight_job::Kept::now; }
+namespace {
 
 void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
     const Entity player = me();
@@ -4836,7 +6028,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
         pengvin::notify("Off The Rails: no driver close by, so you have a passenger seat. For the cab, press "
                         "T next to the front of the train", 10000);
     pengvin::notify(seat.taken ? "Off The Rails: W power, S brake, Space emergency brake, G whistle, T when "
-                                 "done, X for the cab at the other end. If your seat looks wrong, press End"
+                                 "done, X for the cab at the other end. To move your seat: F12, Your seat"
                                : "Off The Rails: stay on board. W power, S brake, Space emergency brake, "
                                  "G whistle, T when done", 10000);
 
@@ -4849,6 +6041,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
     Gates gates;
     Headlights headlights;
     Signals signals;
+    Horn horn;
     Motion motion;
     motion.speed = found_speed;
     Way way;
@@ -4872,7 +6065,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
     bool changing = false;  // the key is still held
     bool stopping = false, stuck = false, hold_for_exit = false, whistling = false, warned = false;
     float ignored_for = 0;
-    toggle_pressed = false;
+    toggle_pressed = service_pressed = false;
     const char *why = "stopped";
     for (;;) {
         const float dt = float(std::min(frame_time, .1));
@@ -4899,6 +6092,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
         if (c.other_end && !changing && seat.taken && !derailed && !stopping) {
             const std::vector<Place> places = cabs_of(lead, cars);
             const auto to = std::find_if(places.begin(), places.end(), [&](const Place &p) { return !(p.car == seat.car); });
+            horn.end();
             if (motion.speed != 0 || track.speed > .5f) {
                 pengvin::notify("Off The Rails: stop the train before you change ends");
             } else if (to == places.end()) {
@@ -4940,6 +6134,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
         if (std::exchange(coupling::swapped, false))
             way.turn();
         if (derailed) {
+            horn.end();
             signals.end();
             if (stopping) { why = "derailed"; break; }
             hud(motion, speed_of(lead), c, top, {"DERAILED"}, job);
@@ -4957,7 +6152,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
         // Where it will go, in the directions of the car.
         crossings.step(player, lead, car, track.speed, (motion.speed < 0) != (at_controls && std::cos(looks() - heading(car)) < 0), dt);
         if (crossings.bonus > 0 && flag(cfg_job))
-            job.pay(crossings.bonus);
+            job.pay(crossings.bonus), career::earn(career::per_rescue);
         crossings.bonus = 0;
         gates.step(crossings, dt);
         signals.step(player, gates, crossings, dt);
@@ -4971,6 +6166,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
         if (derail.on)
             derail.step(crossings, track, dt);
         if (derail.on && derail.came_off) {  // no speed from here on, it slides
+            horn.end();
             if (track.speed < 3)
                 off_the_rails();
             hud(motion, speed_of(lead), c, top, {"DERAILING"}, job);
@@ -5010,15 +6206,24 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
         }
         if (track.speed > 3 && !blocked)
             stuck = warned = false;
+        const bool by_menu = depot::service_row(job.cars.empty() ? "Out of service: no passenger cars" : Job::out ? "Out of service: ON" : "Out of service: OFF");
+        if (service_pressed.exchange(false) || by_menu)
+            job.change_service(motion.speed == 0 && !stuck);
         // A train that something has stopped is not at a stop.
         job.step(dt, std::min(std::fabs(motion.speed), track.speed), motion.speed == 0 && !stuck);
+        if (motion.speed != 0 && !stuck)
+            career::drove(double(std::min(std::fabs(motion.speed), track.speed)) * double(dt), speeding);
 
         depot::driving({lead.a, lead.b});
         const uint64_t speed = pengvin::cell(way.ask(motion.speed));
         call(SET_TRAIN_CRUISE_SPEED, {lead.a, lead.b, speed});
         if (!call(SET_TRAIN_SPEED, {lead.a, lead.b, speed})) { why = "the game refused the speed"; break; }
-        if (c.whistle && !whistling)
-            call(TRIGGER_TRAIN_WHISTLE, {lead.a, lead.b, 0, 1, 0});
+        // The horn sounds where the player sits. A locomotive in front of metro cars whistles itself, not the last car.
+        const Entity whistler = is_metro(lead) ? car : lead;
+        if (is_metro(car))
+            horn.step(c.whistle, c.whistle && !whistling, dt);
+        if ((!is_metro(car) || horn.silent) && c.whistle && !whistling)
+            call(TRIGGER_TRAIN_WHISTLE, {whistler.a, whistler.b, 0, 1, 0});
         whistling = c.whistle;
         const float slow_to = slow_down_to(coords(car), track);
         if (slow_to > 0 && slow_to != slow_was)
@@ -5030,6 +6235,7 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
     }
 
     headlights.end(cab);
+    horn.end();
     if (coupling::beside && seat.from == car)  // out by the coupling, not at the far end of the locomotive
         seat.origin.y = std::copysign(12.f, coupling::beside);
     seat.leave();
@@ -5037,6 +6243,8 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
     depot::driving({0, 0});
     bool waits = hold_for_exit && coupling::waits(lead);  // a lone locomotive does not leave
     job.end(waits);  // paid once the player is out, however the drive ended, unless the shift goes on
+    if (const std::string xp = waits ? std::string() : career::shift_over(); !xp.empty())
+        pengvin::notify(("Off The Rails: " + xp).c_str(), 9000);
     crossings.end();
     gates.end();
     signals.end();
@@ -5044,6 +6252,10 @@ void drive(Entity lead, Entity car, std::vector<Entity> cars, bool whole) {
     toggle_pressed = false;
     if (waits) {
         pengvin::notify("Off The Rails: stopped. The locomotive waits here", 8000);
+    } else if (hold_for_exit && !derailed && coupling::stays(lead)) {
+        waits = true;
+        coupling::park(lead);
+        pengvin::notify("Off The Rails: stopped. Your train waits here", 8000);
     } else if (hold_for_exit) {  // time to step off; T again takes the train back
         pengvin::notify("Off The Rails: stopped. It leaves again in 10 seconds", 8000);
         for (double left = 10; left > 0 && !toggle_pressed && exists(lead); left -= std::min(frame_time, .1)) {
@@ -5109,13 +6321,18 @@ void script(uintptr_t) try {
             continue;
         }
         const Entity lead = lead_of(car);
+        if (const int needs = career::rank_to_drive(model_of(lead)); !career::allowed(needs)) {
+            logf("career: %s is not enough for %016llx", career::name_of(career::rank()), static_cast<unsigned long long>(model_of(lead)));
+            pengvin::notify(("Off The Rails: " + career::why_not(needs)).c_str(), 9000);
+            continue;
+        }
         for (const Entity &c : {car, lead})
             if (std::find(cars.begin(), cars.end(), c) == cars.end())
                 cars.push_back(c);
         bool whole = add_cars(lead, cars);
-        if (!whole)
-            for (const Entity c : std::vector<Entity>(cars))
-                if (!(c == lead) && lead_of(c) == lead && coupling::can_list(c)) {
+        for (const bool cabin : {false, true})  // a locomotive knows all of them, a metro car only those behind it
+            for (const Entity c : whole ? std::vector<Entity>{} : std::vector<Entity>(cars))
+                if (!(c == lead) && has_cabin(c) == cabin && lead_of(c) == lead && coupling::can_list(c)) {
                     whole = add_cars(c, cars);
                     break;
                 }
@@ -5139,6 +6356,58 @@ uint32_t start() {
     return 0;
 }
 
+// 0.7 comes with more lines, in Balsero Railyard. Whoever still has the lines of an earlier version gets the new ones once, under
+// free numbers, and the one line that had to give way to them. Lines that the player changed or placed stay as they are.
+void new_lines(const std::filesystem::path &here, const std::filesystem::path &shipped) {
+    namespace fs = std::filesystem;
+    constexpr int first = 62, last = 79, changed = 4;
+    constexpr uint64_t changed_was = 0x4adb9bddce321ab8ull;
+    const fs::path mark = here / "lines-of-0.7.txt";
+    std::error_code bad;
+    if (fs::exists(mark, bad))
+        return;
+    const auto read = [](const fs::path &p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const auto name = [](int n) { return "my-track-" + std::to_string(n) + ".csv"; };
+    const auto put = [&](int n, const std::string &text) {
+        const fs::path part = here / "carrying.new";
+        std::error_code failed;
+        std::ofstream f(part, std::ios::binary);
+        f << text;
+        f.close();
+        if (!f)
+            return false;
+        fs::rename(part, here / name(n), failed);
+        return !failed;
+    };
+    std::vector<std::string> theirs;
+    for (int n = 1; n < 200; ++n)
+        if (fs::exists(here / name(n), bad))
+            theirs.push_back(read(here / name(n)));
+    const auto has = [&](const std::string &text) { return std::find(theirs.begin(), theirs.end(), text) != theirs.end(); };
+    uint64_t sum = 0xcbf29ce484222325ull;
+    for (const char c : read(here / name(changed)))
+        sum = (sum ^ uint8_t(c)) * 0x100000001b3ull;
+    int added = 0;
+    bool good = true;
+    if (const std::string text = read(shipped / name(changed)); sum == changed_was && !text.empty()) {
+        for (int n = first; good && n <= last; ++n)
+            if (const std::string line = read(shipped / name(n)); !line.empty() && !has(line)) {
+                int free_ = n;
+                for (int k = 1; fs::exists(here / name(free_), bad) && k < 200; ++k)
+                    free_ = k;
+                good = !fs::exists(here / name(free_), bad) && put(free_, line);
+                added += good;
+            }
+        good = good && put(changed, text);  // last: while it is the old one, an update that was cut short goes on next time
+        logf("track: %d new lines that come with the mod were added%s", added, good ? "" : ", but NOT all");
+    }
+    if (good)
+        std::ofstream(mark) << "The lines that came with 0.7 were looked at.\n";
+}
+
 // Own track, the menu and hi-rail were mods of their own while they were being tested. What was saved then is copied once;
 // the old files stay as they are. False if that failed.
 bool carry_over() {
@@ -5155,8 +6424,11 @@ bool carry_over() {
         fs::create_directories(here, bad);
         fs::copy_file(from, to, bad);
     }
-    if (fs::exists(mark, bad))
+    if (fs::exists(mark, bad)) {
+        const auto &mod = pengvin::host->mod_dir;
+        new_lines(here, fs::path(std::string(reinterpret_cast<const char *>(mod.data), mod.len)) / "track");
         return true;
+    }
     fs::create_directories(here, bad);
     int copied = 0;
     const auto copy = [&](const fs::path &from, const fs::path &to) {
@@ -5229,31 +6501,58 @@ bool parts_can_run() {
 }
 
 // What the mod is and its keys, on the left while the train menu is open. Keys that can be changed show as they are set now.
-pengvin_action_id_t toggle_key = 0;
-std::string bound(pengvin_action_id_t id, const char *otherwise) {
-    uint8_t name[48];
-    const auto &ext = pengvin::host->actions_ext;
-    const size_t len = id && ext.format_binding ? ext.format_binding(ext.ctx, id, name, sizeof name) : 0;
-    return len && len <= sizeof name ? std::string(reinterpret_cast<const char *>(name), len) : otherwise;
-}
+pengvin_action_id_t toggle_key = 0, service_key = 0;
+std::string bound(pengvin_action_id_t id, const char *otherwise) { return depot::key_text(id, otherwise); }
 void show_controls() {
+    const bool pad = depot::on_a_pad();
+    const auto fixed = [&](const char *key, const char *buttons) { return pad ? depot::pad_text(buttons) : std::string(key); };
     const std::string menu = bound(depot::key(), "F12");
     ui::controls(std::string("Leonida: Off The Rails ") + version + " beta",
                  {},
                  {{bound(toggle_key, "T"), "Drive a train / hand it back"},
-                  {"W, S", "Power / brake, then reverse"},
-                  {"Space", "Emergency brake"},
-                  {"G", "Whistle"},
-                  {"E", "Change the next switch, or the one next to you"},
-                  {"X", "Cab at the other end, when stopped"},
+                  {pad ? depot::pad_text("RT") + ", " + depot::pad_text("LT") : "W, S", "Power / brake, then reverse"},
+                  {fixed("Space", "RB"), "Emergency brake"},
+                  {fixed("G", "LS"), "Whistle or horn"},
+                  {"E", pad ? "Next switch, or do it in this menu" : "Change the next switch, or the one next to you"},
+                  {fixed("X", "Y+DPadRight"), "Cab at the other end, when stopped"},
                   {bound(coupling::action, "U"), "Uncouple or couple cars"},
                   {bound(hirail::key(), "I"), "Car or truck on / off the rails"},
-                  {"A, D", "Choose the way on scenery rails"},
-                  {bound(freight_job::key, "J"), "Start a freight run, twice to end it"},
-                  {"End", "Change how you sit"},
-                  {"Arrows", "Move your seat, with this menu closed"},
-                  {menu, "Open / close this menu"}},
+                  {pad ? "Left stick" : "A, D", "Choose the way on scenery rails"},
+                  {bound(freight_job::key, "J"), "Start a freight job, twice to end it"},
+                  {pad ? "This menu" : bound(service_key, "O"), "Passenger train out of / in service"},
+                  {menu, "Open / close this menu, also to move your seat"}},
                  {"Created by Amelia", "Made with AI assistance"});
+}
+
+// A script of its own: the game's calls only work from one, and this runs with and without a train.
+void follow_florida(uintptr_t) try {
+    do
+        florida::follow.tick(flag(cfg_florida), std::min(frame_time, .1), player_ready);
+    while (next_frame());
+} catch (...) {
+    pengvin::log("florida: the script ended with an uncaught C++ exception");
+}
+
+// The ranks: read once the folder is there, saved every now and then.
+void follow_career() {
+    static bool read = false, told = false;
+    if (!read) {
+        read = true;
+        const auto &dir = pengvin::host->data_dir;
+        if (dir.len && !career::load(std::string(reinterpret_cast<const char *>(dir.data), dir.len) + "/driver.txt")) {
+            logf("career: driver.txt could not be read. It is kept as driver.txt.unreadable");
+            pengvin::notify("Off The Rails: your rank could not be read, so you start again. The old file is kept", 12000);
+        }
+        logf("career: %s", career::standing().c_str());
+    }
+    const bool on = office::enabled = flag(cfg_career);
+    career::pay_by_rank(on);
+    if (!career::tick(frame_time, on && flag(cfg_unlocks) && !flag(cfg_sandbox), on ? number(cfg_xp) / 100 : 0) && !std::exchange(told, true))
+        logf("career: driver.txt could not be saved");
+    if (const std::string text = career::promotion(); !text.empty()) {
+        logf("career: %s", text.c_str());
+        pengvin::notify(("Off The Rails: " + text).c_str(), 12000);
+    }
 }
 
 void on_tick(uintptr_t user, uint32_t frame, double dt, bool ready) {
@@ -5267,19 +6566,29 @@ void on_tick(uintptr_t user, uint32_t frame, double dt, bool ready) {
     if ((say_in -= frame_time) <= 0 || stations != said) {
         say_in = 5;
         said = stations;
+        office::show_on_map(stations && flag(cfg_career));
         vise_link::show_stations(stations);
     }
+    static bool following = false;
+    if (ready && !following)
+        following = pengvin::host->fibers.spawn(pengvin::host->fibers.ctx, follow_florida, 0) != 0;
     static std::optional<bool> parts;
     if (ready && !parts)
         parts = parts_can_run();
+    if (parts)
+        follow_career();
     if (parts && *parts) {
         static bool freight_runs = false;
         const auto &fibers = pengvin::host->fibers;
         if (ready && !freight_runs)
             freight_runs = fibers.spawn(fibers.ctx, freight_job::script, 0) != 0;
         depot::use_signals(flag(cfg_signals));
+        depot::play_mode(flag(cfg_sandbox));
+        if (const int asked = depot::mode_asked(); asked >= 0)
+            pengvin::host->config.set_bool(pengvin::host->config.ctx, cfg_sandbox, asked == 1);
         depot::tick(dt, ready);
         hirail::tick(dt, ready);
+        placer::tick(dt, ready);
         static bool told = false;
         if (ready && !told) {
             told = true;
@@ -5288,11 +6597,22 @@ void on_tick(uintptr_t user, uint32_t frame, double dt, bool ready) {
         if (depot::controls_open())
             show_controls();
     }
+    shapes::frame();
     sdk_tick(user, frame, dt, ready);
 }
 
-void on_toggle(uintptr_t, pengvin_action_id_t) { toggle_pressed = true; }
-void on_couple(uintptr_t, pengvin_action_id_t) { coupling::pressed = true; }
+void on_toggle(uintptr_t, pengvin_action_id_t) {
+    if (!placer::on())
+        toggle_pressed = true;
+}
+void on_couple(uintptr_t, pengvin_action_id_t) {
+    if (!placer::on())
+        coupling::pressed = true;
+}
+void on_service(uintptr_t, pengvin_action_id_t) {
+    if (!placer::on())
+        service_pressed = true;
+}
 
 }  // namespace
 
@@ -5369,7 +6689,7 @@ void frame() {
 extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t *host,
                                                      pengvin_mod_callbacks_t *callbacks) {
     if (callbacks && callbacks->size >= sizeof *callbacks)
-        callbacks->overlay = glow::overlay;
+        callbacks->overlay = overlay;
     if (!pengvin::start_tick(host, callbacks, start))
         return false;
     sdk_tick = callbacks->tick;
@@ -5415,20 +6735,20 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t *h
     cfg_reach = real_setting("reach", "Reach (metres)", "How close a train must be to take it over.",
                              40, 10, 100, 5);
     cfg_seat = switch_setting("seat", "Sit in the train", "Takes the driver's place, or a passenger seat when no driver is close. Off lets you ride wherever you stand.", true);
-    cfg_side = real_setting("seat_side", "Seat: left / right (metres)", "Also the left and right arrows while "
-                            "you drive.", 0, -2, 2, .05);
-    cfg_forward = real_setting("seat_forward", "Seat: back / forward (metres)", "Also the up and down arrows "
-                               "while you drive.", 0, -15, 15, .1);
-    cfg_height = real_setting("seat_height", "Seat: height (metres)", "Also Page Up and Page Down while you "
-                              "drive.", 0, -3, 3, .05);
-    cfg_turned = switch_setting("seat_turned", "Seat: face the other way", "Also Home while you drive.", false);
+    cfg_side = real_setting("seat_side", "Seat: left / right (metres)", "Also in the train menu, on the page Your "
+                            "seat.", 0, -2, 2, .05);
+    cfg_forward = real_setting("seat_forward", "Seat: back / forward (metres)", "Also in the train menu, on the page "
+                               "Your seat.", 0, -15, 15, .1);
+    cfg_height = real_setting("seat_height", "Seat: height (metres)", "Also in the train menu, on the page Your "
+                              "seat.", 0, -3, 3, .05);
+    cfg_turned = switch_setting("seat_turned", "Seat: face the other way", "Also in the train menu, on the page Your seat.", false);
     cfg_job = switch_setting("job", "Paid job", "Pays you for driving and for passengers who get on or off.", true);
     cfg_minute = real_setting("pay_minute", "Pay per minute ($)", "While the train is moving.", 60, 0, 1000, 10);
     cfg_fare = real_setting("pay_passenger", "Pay per passenger ($)", "For each one who gets on, and again when "
                             "they get off.", 15, 0, 500, 5);
     cfg_metric = switch_setting("metric", "Speed in km/h", "Off shows mph.", false);
     cfg_game_seat = switch_setting("game_seat", "Use the game's own driver seat", "Off holds you at the end of the "
-                                   "train instead. Also End while you drive.", true);
+                                   "train instead. Also in the train menu, on the page Your seat.", true);
     cfg_hud = switch_setting("hud", "Show speed", "The speed panel while you drive.", true);
     cfg_crossings = switch_setting("crossings", "Stop traffic for the train", "Drivers brake before the track while "
                                    "your train passes.", true);
@@ -5442,8 +6762,8 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t *h
                                 "far too fast through a corner. New, and may freeze the game.", false);
     cfg_bells = real_setting("bells", "Crossing bells (volume)", "How loud the bell of a crossing is. 0 turns it off.", 60, 0, 100, 5);
     cfg_flashers = switch_setting("flashers", "Crossing warning lights", "Two red lights take turns at each closed gate.", true);
-    cfg_events = real_setting("events", "Trouble at crossings (%)", "How often a car gets stuck on the track or ignores the "
-                              "gates at a crossing ahead. 0 turns it off.", 20, 0, 100, 5);
+    cfg_events = real_setting("events", "Trouble at crossings (%)", "How often a car gets stuck on the track as the "
+                              "gates come down at a crossing ahead. 0 turns it off.", 20, 0, 100, 5);
     cfg_reverse = real_setting("reverse_speed", "Top speed in reverse (km/h)", "The fastest the train goes backwards.", 60, 10, 320, 5);
     cfg_marker = switch_setting("marker", "Show where to stop", "An arch over the track where the front of your train should stop: at "
                                 "stations, and on a freight run.", true);
@@ -5454,6 +6774,26 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t *h
                                  "and at the ends of your loops while the track ahead is taken.", true);
     cfg_touch = switch_setting("touch", "Couple by touching", "Cars couple by themselves when your train touches them at walking pace. Off "
                                "leaves it to the key.", true);
+    cfg_limits = switch_setting("limits", "Speed limits", "Shows the speed limit while you drive, and warns you before a lower one. Well over it, the "
+                                "paid job does not pay for the time.", true);
+    cfg_dwell = real_setting("station_time", "Time at a station (seconds)", "How long a passenger train has to stand at a station before it may "
+                             "leave. It also waits until everyone is on board.", 20, 0, 120, 5);
+    cfg_horn = real_setting("horn", "Metro horn (volume)", "How loud the horn of the metro is. 0 turns it off.", 60, 0, 100, 5);
+    cfg_rush = switch_setting("rush_hour", "Rush hours", "In the morning many people go from the towns to the city, and in the afternoon back again. Few travel at "
+                              "night. Off is the same all day.", true);
+    cfg_florida = switch_setting("florida", "Florida time and weather", "The game follows the time and weather in Miami right now, also when you are not on "
+                                 "a train. A day then lasts 24 hours. Missions keep their own. Asks aviationweather.gov for the weather, and sends nothing "
+                                 "about you.", false);
+    cfg_keep = switch_setting("remember_trains", "Remember trains and cars", "With own track on, the trains you spawned and the cars you left somewhere stay "
+                              "there, also the next time you play.", true);
+    cfg_sandbox = switch_setting("sandbox", "Sandbox mode", "Spawn any train yourself, from the train menu. Off is career mode: trains come with timetables and "
+                                 "freight jobs, and trains on a timetable run from the start.", false);
+    cfg_career = switch_setting("ranks", "Ranks and driver's office", "XP and ranks for driving, and the office with its icon on the map and the uniforms.", true);
+    cfg_unlocks = switch_setting("unlocks", "Unlock trains by rank", "You start with the metro and unlock more trains as you are promoted. Off gives you "
+                                 "every train at once. You still earn XP.", true);
+    cfg_xp = real_setting("xp_speed", "XP speed (%)", "How fast you earn XP. 200 is twice as fast.", 100, 0, 500, 25);
+    cfg_side_jobs = switch_setting("side_jobs", "Jobs for cars on side tracks", "Coupling to cars that wait on a side track gives you a random freight "
+                                   "job for them.", true);
     if (carried)
         logf("settings: %d carried over from TrainDriver", carried);
 
@@ -5473,23 +6813,40 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t *h
     couple.label = PENGVIN_UTF8_LIT("Uncouple / couple locomotive");
     couple.description = PENGVIN_UTF8_LIT("On foot between two cars, or in the cab when the last car is at the cars to pick up.");
     couple.default_key = {'U', 0};
+    couple.default_pad = {PENGVIN_PAD_RIGHT_THUMB | PENGVIN_PAD_DPAD_DOWN};
     couple.consume = true;
     couple.callback = on_couple;
     coupling::action = host->actions.register_action(host->actions.ctx, &couple);
     pengvin_action_desc_t freight{};
     freight.size = sizeof freight;
     freight.id = PENGVIN_UTF8_LIT("freight");
-    freight.label = PENGVIN_UTF8_LIT("Start / end a freight run");
-    freight.description = PENGVIN_UTF8_LIT("Cars from the yard to the cargo dock and back. Press twice to end it.");
+    freight.label = PENGVIN_UTF8_LIT("Start / end a freight job");
+    freight.description = PENGVIN_UTF8_LIT("The freight service that is offered now, another one each time. Press twice to end it.");
     freight.default_key = {'J', 0};
+    freight.default_pad = {PENGVIN_PAD_RIGHT_THUMB | PENGVIN_PAD_DPAD_RIGHT};
     freight.consume = true;
-    freight.callback = freight_job::on_key;
+    freight.callback = [](uintptr_t user, pengvin_action_id_t id) {
+        if (!placer::on())
+            freight_job::on_key(user, id);
+    };
     freight_job::key = host->actions.register_action(host->actions.ctx, &freight);
+    pengvin_action_desc_t service{};
+    service.size = sizeof service;
+    service.id = PENGVIN_UTF8_LIT("service");
+    service.label = PENGVIN_UTF8_LIT("Out of service");
+    service.description = PENGVIN_UTF8_LIT("While you drive a passenger train: everyone gets off at the next station, and you take the train to the depot at Balsero Railyard. Press again to undo.");
+    service.default_key = {'O', 0};
+    service.consume = true;
+    service.callback = on_service;
+    service_key = host->actions.register_action(host->actions.ctx, &service);
     depot::attach(host, callbacks);
     hirail::attach(host, callbacks, cfg_metric);
+    placer::attach(host, callbacks);
     static void (*sdk_shutdown)(uintptr_t) = callbacks->shutdown;
     callbacks->shutdown = [](uintptr_t user) {
         depot::shutdown();
+        placer::shutdown();
+        career::save();
         if (sdk_shutdown)
             sdk_shutdown(user);
     };

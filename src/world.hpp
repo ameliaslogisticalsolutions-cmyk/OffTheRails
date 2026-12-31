@@ -18,7 +18,7 @@ struct Quad {
     float x[4], y[4];  // around it, in order
     uint32_t rgba;
 };
-enum Layer { TRACK_NODES, STOP_HERE, LAYERS };  // the later ones on top
+enum Layer { TRACK_NODES, STOP_HERE, PLACED, LAYERS };  // the later ones on top
 
 struct Shown {
     std::vector<Quad> quads;
@@ -42,6 +42,7 @@ inline Quad dot(float x, float y, float size, float aspect, uint32_t rgba) {
     const float w = size / aspect / 2, h = size / 2;
     return {{x, x + w, x, x - w}, {y - h, y, y + h, y}, rgba};
 }
+inline std::atomic<bool> behind{false};  // a menu of the game, such as its map, is over the picture: nothing of the mod is drawn, and no key is its own
 inline std::atomic<float> aspect{16.f / 9};  // of the view, as it was drawn last
 
 inline void draw(const pengvin_overlay_t *surface) {

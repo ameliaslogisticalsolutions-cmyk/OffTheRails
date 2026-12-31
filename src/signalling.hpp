@@ -19,11 +19,14 @@
 namespace signalling {
 
 constexpr uint32_t nowhere = 0xFFFFFFFF;
-constexpr float horizon = 1000;       // metres each train asks for
+constexpr float horizon = 1000;       // metres each of the game's trains asks for
+constexpr float reach_ahead = 500;     // and how far ahead of the player's train anything is looked at: trains, drawbridges, switches
 constexpr float sight = 2000;         // how far ahead a train's way is looked at
 constexpr float short_stretch = 100;  // two signals closer than this count as one
 constexpr float room = 60;            // kept from another train where there is no stop place to wait at
-constexpr float beside = 4.2f;        // tracks closer than this cannot be used side by side
+constexpr float behind = 150;          // and from the player's last car by a train that comes after it
+constexpr float before_gap = 25;       // where to stop before a drawbridge without a signal
+constexpr float beside = 3.6f;        // tracks closer than this cannot be used side by side. The game lays double track 4.0 to 4.5 m apart
 constexpr float before_join = 15;     // a stop place is this far from where the tracks come together
 constexpr float brakes = .5f;         // of the game's trains when they are held, m/s2
 constexpr float free_speed = 1e9f;
@@ -36,6 +39,7 @@ inline float flat(P a, P b) { return std::hypot(a.x - b.x, a.y - b.y); }
 struct Track {
     std::function<bool(uint32_t id, P &at)> at;                                              // false: not known
     std::function<uint32_t(uint32_t from, uint32_t here)> on;                                // the next point as the switches are set
+    std::function<uint32_t(uint32_t from, uint32_t here)> on_other;                          // the same for the game's trains, if that differs
     std::function<void(uint32_t here, std::vector<uint32_t> &to)> links;                     // every point that is joined to it
 };
 // A switch: a train from `stem` can go on to either of two.
@@ -59,7 +63,7 @@ struct Train {
 };
 
 enum class Aspect { none, clear, caution, stop };
-enum class Why { nothing, ahead, facing, crossing };  // the other train goes our way, comes towards us, or comes from another track
+enum class Why { nothing, ahead, facing, crossing, drawbridge };  // the other train goes our way, comes towards us, or comes from another track
 struct Next {                                         // for the driver
     Aspect aspect = Aspect::none;                     // none: no signal within reach and nothing in the way
     float away = 0;                                   // metres from the nose to where to stop
@@ -68,9 +72,11 @@ struct Next {                                         // for the driver
     uint32_t fork = nowhere;                          // and the switch there
     Why why = Why::nothing;
     float other = -1;        // metres along our way to the other train or the track it has
+    uint64_t by = 0;         // that train
+    uint32_t point = nowhere;  // and where it is in our way
     bool in_loop = false;    // stopped before such a place: the track ahead is given up for others
     bool tail_out = false;   // but the last cars still block the other track
-    float waiting = -1;      // one of the game's trains is held because of us, this far away as the crow flies
+    float waiting = -1;      // one of the game's trains is held because of us, this far from the closest of our cars
     bool passed = false;     // we just went past a signal at stop
 };
 struct Order {  // for one of the game's trains
@@ -84,6 +90,10 @@ class Signals {
   public:
     std::vector<Order> orders;
     Next next;
+    struct Closed {
+        float away = -1;     // from the player's nose to where the drawbridge opens, or -1
+        bool sure = false;   // it is up. If not, it is too far away to tell
+    } closed;
 
     // After a change of track, switches or signals that are known. Not for a switch that is only set the other way.
     void rebuild(const Track &track, const std::vector<Fork> &forks, const std::vector<Bridge> &bridges,
@@ -302,7 +312,7 @@ class Signals {
         if (t.mine && !t.driven)
             return;  // parked: it only has the track it stands on
         // Ahead of it, as the switches are set.
-        const float needs = t.speed * t.speed / (2 * (t.mine ? 1.f : brakes));
+        const float needs = std::min(t.speed * t.speed / (2 * (t.mine ? 1.f : brakes)), t.mine ? reach_ahead : free_speed);
         float braking = needs + (t.speed > .5f ? 20 : 0);
         uint32_t back = t.cars[0].back, here = t.cars[0].front;
         P last, p;
@@ -331,7 +341,7 @@ class Signals {
                 add_hard(r, here);
             if (gone > sight)
                 break;
-            const uint32_t to = track.on(back, here);
+            const uint32_t to = !t.mine && track.on_other ? track.on_other(back, here) : track.on(back, here);
             back = here, here = to, last = p;
         }
         if (t.mine && m.still > 3 && !r.places.empty() && r.places[0].join) {
@@ -364,6 +374,13 @@ class Signals {
 
     // The game keeps its own trains apart by itself, unless one of them stands because of us.
     bool matters(const Train &a, const Train &b) const { return a.mine || b.mine || held.count(a.id) || held.count(b.id); }
+
+    // Not to be reached with the player's usual brakes any more. It is only looked for from 500 m, so a signal can be right there by then.
+    static bool too_close(const Train &t, float away) { return t.speed * t.speed / 8 > away + 15; }
+    Key memory_stop(uint64_t id) const {
+        const auto m = memory.find(id);
+        return m == memory.end() ? Key{nowhere, nowhere} : m->second.stop;
+    }
 
     static Why how(const Run &me, const Run &other, size_t at) {
         // Which way does the other one go over this track?
@@ -402,7 +419,12 @@ class Signals {
                 return k->second;
             if (const auto k = had.find(p); k != had.end() && k->second != me && matters(t, trains[size_t(k->second)])) {
                 // Two trains towards each other would both wait for ever, so then the player goes first and can reach a loop.
-                if (!(t.driven && how(r, runs[size_t(k->second)], at) == Why::facing))
+                // One that is only on its way here counts for the player once it is close to where the switches bring it onto our track.
+                if (!t.driven)
+                    return k->second;
+                const Run &other = runs[size_t(k->second)];
+                const auto there = other.index.find(p);
+                if (there != other.index.end() && other.path[there->second].away <= reach_ahead && how(r, other, at) != Why::facing)
                     return k->second;
             }
             return -1;
@@ -420,7 +442,7 @@ class Signals {
             // Where no other stop place follows, a kilometre from the signal has to do.
             const float most = part < r.places.size() ? ends : (part ? r.places[part - 1].away : 0) + horizon;
             size_t last = first;
-            while (last < r.path.size() && r.path[last].away <= most)
+            while (last < r.path.size() && r.path[last].away <= (t.driven ? std::min(most, reach_ahead) : most))
                 ++last;
             for (size_t i = first; i < last; ++i) {
                 int o = is_in_the_way(i);
@@ -430,11 +452,19 @@ class Signals {
                     continue;
                 r.blocked = true, r.by = o, r.conflict = r.path[i].away;
                 r.why = how(r, runs[size_t(o)], i);
-                if (part) {
+                // Not right up to the player's last car: at the last signal that leaves room, or where there is none, with that room.
+                if (!t.mine && trains[size_t(o)].mine && r.why == Why::ahead && (part ? r.conflict - r.places[part - 1].away : 0) < behind) {
+                    r.away = std::max(0.f, r.conflict - behind);
+                    for (size_t k = 0; k < part; ++k)
+                        if (r.places[k].away <= r.away && r.places[k].away > r.away - 300)
+                            r.place = int(k);
+                    if (r.place >= 0)
+                        r.away = r.places[size_t(r.place)].away;
+                } else if (part && !(t.driven && too_close(t, r.places[part - 1].away) && !(memory_stop(t.id) == r.places[part - 1].key))) {
                     r.place = int(part) - 1, r.away = r.places[part - 1].away;
-                } else {  // past the last stop place already: as far as it goes
+                } else {  // past the last stop place already, or seen too late to stop there: as far as it goes
                     r.away = std::max(0.f, r.conflict - room);
-                    for (size_t k = first; k < i && r.path[k].away <= r.away; ++k)
+                    for (size_t k = 0; k < i && r.path[k].away <= r.away; ++k)
                         taken.emplace(r.path[k].id, me);
                 }
                 return;
@@ -442,7 +472,7 @@ class Signals {
             for (size_t i = first; i < last; ++i)
                 taken.emplace(r.path[i].id, me);
             // Nothing past the horizon is asked for, once the stretch that lies across it is ours.
-            if (ends > horizon)
+            if (ends > (t.driven ? reach_ahead : horizon))
                 return;
             first = last;
         }
@@ -481,18 +511,36 @@ class Signals {
                 next.aspect = r.blocked && r.place == 1 ? Aspect::caution : Aspect::clear;
                 next.away = r.places[0].away, next.signal = true;
             }
-            next.joins = next.signal && r.places[0].join;
+            // A drawbridge that is up, if there is nothing to stop for before it: at the last signal before it, or a little way off.
+            bool at_bridge = false;
+            if (closed.away >= 0) {
+                float stop = std::max(0.f, closed.away - before_gap);
+                for (const Place &p : r.places)
+                    if (p.away < closed.away - 10 && p.away > closed.away - 600 && !(closed.sure && too_close(t, p.away)))
+                        stop = p.away;
+                if (at_bridge = !(next.aspect == Aspect::stop && next.away <= stop); at_bridge) {
+                    next.aspect = closed.sure ? Aspect::stop : Aspect::caution;
+                    next.away = stop, next.signal = true, next.why = Why::drawbridge, next.other = closed.away;
+                }
+            }
+            next.joins = next.signal && !at_bridge && r.places[0].join;
             if (next.joins)
                 for (const Step &s : r.path)
                     if (s.away >= r.places[0].away && is_fork.count(s.id)) {
                         next.fork = s.id;
                         break;
                     }
-            if (r.blocked)
-                next.why = r.why, next.other = r.conflict;
-            next.in_loop = r.yields, next.tail_out = r.yields && r.tail_out;
+            if (r.blocked && !at_bridge) {
+                next.why = r.why, next.other = r.conflict, next.by = trains[size_t(r.by)].id;
+                for (const Step &s : r.path)
+                    if (s.away >= r.conflict) {
+                        next.point = s.id;
+                        break;
+                    }
+            }
+            next.in_loop = r.yields && !at_bridge, next.tail_out = r.yields && r.tail_out;
             // A signal at stop that was right before the nose and is not ahead any more.
-            const bool red = next.aspect == Aspect::stop && next.signal;
+            const bool red = next.aspect == Aspect::stop && next.signal && !at_bridge;
             if (m.red && t.speed > .3f && m.away < std::max(15.f, t.speed) &&
                 std::none_of(r.places.begin(), r.places.end(), [&](const Place &p) { return p.key == m.place; }) &&
                 r.path.size() > 1)
@@ -500,16 +548,21 @@ class Signals {
             m.red = red;
             if (red)
                 m.place = r.places[0].key, m.away = r.away;
+            const auto where = [&](const Edge &e, P &p) {
+                P a, b;
+                if (!track.at(e.back, a) || !track.at(e.front, b))
+                    return false;
+                const float s = e.in / std::max(flat(a, b), .1f);
+                p = {a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s, a.z};
+                return true;
+            };
             P here, there_;
-            if (t.cars.empty() || !track.at(t.cars[0].front, here))
-                continue;
             for (size_t k = 0; k < trains.size(); ++k)
-                if (!trains[k].mine && runs[k].blocked && runs[k].by == int(i) && trains[k].cars.size() &&
-                    track.at(trains[k].cars[0].front, there_)) {
-                    const float d = flat(here, there_);
-                    if (next.waiting < 0 || d < next.waiting)
-                        next.waiting = d;
-                }
+                if (!trains[k].mine && runs[k].blocked && runs[k].by == int(i) && trains[k].cars.size() && where(trains[k].cars[0], there_))
+                    for (const Edge &e : t.cars)
+                        if (where(e, here))  // the middle of that car
+                            if (const float d = std::max(0.f, flat(here, there_) - 8.5f); next.waiting < 0 || d < next.waiting)
+                                next.waiting = d;
         }
     }
 };
@@ -534,6 +587,8 @@ inline std::string signal_line(const Next &n, bool metric) {
 inline std::string advice_line(const Next &n, bool metric) {
     if (n.passed)
         return "You passed a stop signal";
+    if (n.why == Why::drawbridge)
+        return n.aspect == Aspect::stop ? "Drawbridge is up" : "Drawbridge ahead, it may be up";
     if (n.tail_out)
         return "Your last cars still block the other track";
     if (n.in_loop && n.aspect == Aspect::stop)

@@ -1,5 +1,5 @@
-// The freight job without the game. See run.sh.
-#include "freight.h"
+// The freight job without the game. Usage: g++ -std=c++17 -Wall -Wextra -I.. test.cpp -o /tmp/freight-test && /tmp/freight-test
+#include "../freight.h"
 
 #include <map>
 

@@ -76,10 +76,13 @@ struct Host {
     std::function<void(const std::vector<Id> &)> remove;
     std::function<bool(Id)> exists;
     std::function<void(int64_t)> earn;                // dollars, onto the shift
+    std::function<double()> raise;                    // what pay is multiplied with, by rank; none is 1
     std::function<void(const std::string &)> say;     // a message
     std::function<void(const P *, const char *)> mark;  // one place on the map; nullptr takes it off
     std::function<void(const char *)> log;
     std::function<int(int)> pick;                     // a number from 0 up to but not including this one
+    std::function<std::vector<P>(const std::vector<P> &)> roads;  // where a road crosses this track; may be empty
+    std::function<bool()> hold;                       // no cars yet: the player has no locomotive. May be empty
 };
 
 // Where the end of the train that comes first is to stop. From `at` the track goes on towards the train that way, and the
@@ -197,29 +200,118 @@ inline std::vector<Cut> cuts_on(const std::vector<Section> &sections) {
 
 // ---- the job
 
+inline const Car *engine_of(const Chain &t) {
+    for (const Car &c : t)
+        if (c.engine)
+            return &c;
+    return nullptr;
+}
+inline bool still(const Chain &t) {
+    return std::all_of(t.begin(), t.end(), [](const Car &c) { return std::fabs(c.speed) < .3f; });
+}
+
+// Makes cars appear at a place that the player comes to with a locomotive, for any job.
+class Bringer {
+public:
+    static constexpr float within = 55;  // how close the player has to be before cars are asked for; the game lists vehicles within some 60 m
+    explicit Bringer(const Host &h) : host(&h) {}
+
+    void reset() { tries = 0, wait = 0, crowded = false; }
+    void next_place() { tries = 0, crowded = false; }
+    void pass(double dt) { wait -= dt; }
+    bool spent() const { return tries >= most_tries; }
+
+    // How to get cars to appear: close to the place, but not too close.
+    std::string way_to(P here, const Cut &c, const char *rest) const {
+        const float far = apart(here, c.place.at);
+        const std::string now_at = ": " + std::to_string(int(far + .5f)) + " m now";
+        if (crowded)
+            return on_place ? "Take your locomotive off the track at " + c.where + ". The cars need that room"
+                            : "Move your locomotive about 40 m away from " + c.where + now_at;
+        return far < 200 ? "Stop about 40 m before " + c.where + now_at : "Go to " + c.where + rest;
+    }
+    // Asks for a cut of cars once the player is close and no train moves there, a few times if need be. True once they stand there.
+    template <class Make> bool bring(const View &v, const Cut &c, std::vector<Id> &cut, Make make) {
+        if (spent() || wait > 0 || apart(v.player, c.place.at) > within || (host->hold && host->hold()))
+            return false;
+        for (const Chain &t : v.trains)
+            if (engine_of(t) && !still(t) && std::any_of(t.begin(), t.end(), [&](const Car &k) { return apart(k.at, c.place.at) < 150; }))
+                return false;
+        const Car *loco = lone(v);
+        if (crowded && loco && apart(loco->at, stood) < 15)
+            return false;
+        crowded = false;
+        cut = make();
+        wait = 5;
+        if (cut.empty() && loco) {
+            const float far = apart(loco->at, c.place.at);
+            on_place = (loco->at.x - c.place.at.x) * c.place.way_x + (loco->at.y - c.place.at.y) * c.place.way_y < 0;
+            if (far < (on_place ? clear_behind : clear_ahead)) {
+                crowded = true, stood = loco->at;
+                host->log("freight: no cars, and the locomotive stands close by. Waiting for it to move");
+                host->say(on_place ? "There is no room for the cars. Take your locomotive off the track at " + c.where
+                                  : "There is no room for the cars. Move your locomotive about 40 m away from " + c.where);
+                return false;
+            }
+        }
+        ++tries;
+        char line[96];
+        snprintf(line, sizeof line, "freight: try %d on %s, %zu cars", tries, c.where.c_str(), cut.size());
+        host->log(line);
+        return !cut.empty();
+    }
+
+private:
+    static constexpr float clear_ahead = 35;   // from the place to a locomotive in front of it; the mod wants 30
+    static constexpr float clear_behind = 120;  // the cars stand there
+    static constexpr int most_tries = 4;
+    const Host *host;  // of the job this belongs to
+    int tries = 0;
+    double wait = 0;
+    bool crowded = false;   // refused, with the locomotive so close that it may be the reason
+    bool on_place = false;  // it stands on the side where the cars go
+    P stood;                // where it stood then
+
+    // The locomotive without cars that is closest to the player.
+    static const Car *lone(const View &v) {
+        const Car *found = nullptr;
+        for (const Chain &t : v.trains)
+            if (t.size() == 1 && t[0].engine && (!found || apart(t[0].at, v.player) < apart(found->at, v.player)))
+                found = &t[0];
+        return found;
+    }
+};
+
 enum class Step { OFF, COLLECT, HAUL, AROUND, PUSH, FETCH, RETURN };
 
 class Job {
 public:
     explicit Job(Host h, Pay p = {}) : host(std::move(h)), pay(p) {}
+    Job(const Job &) = delete;  // bringer knows where its host is
 
     Step step() const { return now; }
     bool on() const { return now != Step::OFF; }
+    const Cut &origin() const { return yard[siding]; }  // the first cars to collect
+    // Whether this car is one of the job's, also after it was delivered.
+    bool has(Id id) const {
+        return holds(out, id) || holds(back, id) || std::any_of(left.begin(), left.end(), [&](const Left &l) { return holds(l.cars, id); });
+    }
     double minutes_left() const { return pay.minutes - clock / 60; }
 
     // With the tracks marked for cars, if there are any.
     void start(const std::vector<Section> &marked = {}) {
         if (on())
             return;
-        clock = 0, wait = 0, tries = 0, fastest = 0, earned = 0;
-        timing = false, no_return = false, closing = false, crowded = false;
+        clock = 0, fastest = 0, earned = 0;
+        bringer.reset();
+        timing = false, no_return = false, closing = false;
         out.clear(), back.clear();
         yard = cuts_on(marked);
         if (yard.empty())
             yard = sidings;
         siding = size_t(host.pick(int(yard.size()))), tried = 1;
         go(Step::COLLECT);
-        host.say("Freight run: cars for the cargo dock wait on " + yard[siding].where + " of the yard. Bring a locomotive without cars, and stop at the arch over the track, about 40 m before them");
+        host.say("Freight run: cars for the cargo dock wait on " + yard[siding].where + " of Balsero Railyard. Bring a locomotive without cars, and stop at the arch over the track, about 40 m before them");
     }
 
     // Ends it early. What was earned so far stays earned.
@@ -237,12 +329,12 @@ public:
     std::string goal() const {
         switch (now) {
         case Step::OFF: return "";
-        case Step::COLLECT: return out.empty() ? way_to(yard[siding], " in the yard") : "Couple to the " + cars(out) + " on " + yard[siding].where;
+        case Step::COLLECT: return out.empty() ? bringer.way_to(here, yard[siding], " at Balsero Railyard") : "Couple to the " + cars(out) + " on " + yard[siding].where;
         case Step::HAUL: return "Take the cars to the loop before the dock and stop";
         case Step::AROUND: return "Uncouple, run around the cars and couple at the south end";
         case Step::PUSH: return "Push the cars onto the west dock track and uncouple";
-        case Step::FETCH: return back.empty() ? way_to(dock_east, " for the cars to take back") : "Couple to the " + cars(back) + " on the east dock track";
-        case Step::RETURN: return "Take the cars to the receiving track in the yard and uncouple";
+        case Step::FETCH: return back.empty() ? bringer.way_to(here, dock_east, " for the cars to take back") : "Couple to the " + cars(back) + " on the east dock track";
+        case Step::RETURN: return "Take the cars to the receiving track at Balsero Railyard and uncouple";
         }
         return "";
     }
@@ -252,7 +344,7 @@ public:
         places.clear();
         switch (now) {
         case Step::OFF: return "";
-        case Step::COLLECT: places = {yard[siding].place.at}; return "Cars in the yard";
+        case Step::COLLECT: places = {yard[siding].place.at}; return "Cars at Balsero Railyard";
         case Step::HAUL: places = {loop_middle, {-821.6f, 6411.8f, 6}}; return "Loop before the dock";
         case Step::AROUND: return "South end of the cars";
         case Step::PUSH: places = {west_middle}; return "West dock track";
@@ -302,7 +394,7 @@ public:
             return;
         if (timing)
             clock += v.dt;
-        wait -= v.dt;
+        bringer.pass(v.dt);
         // Cars that are gone for good, such as after a derailment. The game also drops what is far away from the player, so
         // a cut is only missed while the player should see it.
         std::vector<Id> &cut = now == Step::FETCH || now == Step::RETURN ? back : out;
@@ -322,10 +414,10 @@ public:
                 const int stands = standing(v, c);
                 if (stands == 1)
                     return host.say("The " + cars(out) + " on " + c.where + " are yours to take");
-                if (stands == 2 || (!bring(v, c, out) && tries >= most_tries)) {
+                if (stands == 2 || (!bring(v, c, out) && bringer.spent())) {
                     if (tried++ >= yard.size())
                         return stop("the game would not bring any cars. The log says more");
-                    siding = (siding + 1) % yard.size(), tries = 0, crowded = false;
+                    siding = (siding + 1) % yard.size(), bringer.next_place();
                     mark();
                     host.say("The cars are on " + yard[siding].where + " instead");
                 }
@@ -334,7 +426,7 @@ public:
             if (coupled(v, out)) {
                 timing = true;
                 go(Step::HAUL);
-                host.say("Take the cars to the loop before the dock. Keep right where the track splits after the yard: the left one crosses the broken bridge");
+                host.say("Take the cars to the loop before the dock. Keep right where the track splits after Balsero Railyard: the left one crosses the broken bridge");
             }
             return;
         }
@@ -355,7 +447,7 @@ public:
             return;
         case Step::PUSH: {
             // The cars to take back come while the player is busy on the track beside them.
-            if (back.empty() && !no_return && !bring(v, dock_east, back) && tries >= most_tries)
+            if (back.empty() && !no_return && !bring(v, dock_east, back) && bringer.spent())
                 no_return = true;
             if (!alone(v, out, [](P p) { return beside(p, west_track) < 2.5f; }))
                 return;
@@ -364,18 +456,18 @@ public:
             if (no_return)
                 return finish("There are no cars to take back today");
             go(Step::FETCH, false);
-            host.say("Delivered. Now fetch the cars on the east dock track and take them back to the yard");
+            host.say("Delivered. Now fetch the cars on the east dock track and take them back to Balsero Railyard");
             return;
         }
         case Step::FETCH:
             if (back.empty()) {
-                if (!bring(v, dock_east, back) && tries >= most_tries)
+                if (!bring(v, dock_east, back) && bringer.spent())
                     finish("The game would not bring cars to take back");
                 return;
             }
             if (coupled(v, back)) {
                 go(Step::RETURN);
-                host.say("Take the cars to the receiving track in the yard, and uncouple there. Before the yard, stay on the main line over the river: the track to the right crosses the broken bridge");
+                host.say("Take the cars to the receiving track at Balsero Railyard, and uncouple there. Before the yard, stay on the main line over the river: the track to the right crosses the broken bridge");
             }
             return;
         case Step::RETURN:
@@ -389,13 +481,10 @@ public:
         }
     }
 
-    static constexpr float bring_within = 55;  // how close the player has to be before cars are asked for; the game lists vehicles within some 60 m
+    static constexpr float bring_within = Bringer::within;
+    static constexpr float stop_short = 36;    // the marker for the locomotive's front: close enough to bring cars, and clear of them
 
 private:
-    static constexpr float clear_ahead = 35;   // from the place to a locomotive in front of it; the mod wants 30
-    static constexpr float stop_short = 36;    // the marker for the locomotive's front: close enough to bring cars, and clear of them
-    static constexpr float clear_behind = 120;  // the cars stand there
-    static constexpr int most_tries = 4;
     static constexpr size_t most_cars = 8;  // what the dock track has room for, with some to spare
     static constexpr float gentle_speed = 1.6f;  // m/s, some 6 km/h or 4 mph
     static constexpr float car_length = 20;      // about, between the middles of two coupled cars
@@ -403,15 +492,12 @@ private:
     Host host;
     Pay pay;
     Step now = Step::OFF;
-    double clock = 0, wait = 0;
+    double clock = 0;
     bool timing = false, no_return = false, closing = false, praised = false;  // praised: one gentle coupling is paid a step
     std::vector<Cut> yard = sidings;
     size_t siding = 0, tried = 0;
-    int tries = 0;
+    Bringer bringer{host};
     float fastest = 0;  // while closing in on the cut
-    bool crowded = false;  // refused, with the locomotive so close that it may be the reason
-    bool on_place = false;  // it stands on the side where the cars go
-    P stood;                // where it stood then
     int64_t earned = 0;
     std::vector<Id> out, back;
     struct Left {
@@ -449,15 +535,6 @@ private:
     static bool has(const Chain &t, Id id) {
         return std::any_of(t.begin(), t.end(), [&](const Car &c) { return c.id == id; });
     }
-    static const Car *engine_of(const Chain &t) {
-        for (const Car &c : t)
-            if (c.engine)
-                return &c;
-        return nullptr;
-    }
-    static bool still(const Chain &t) {
-        return std::all_of(t.begin(), t.end(), [](const Car &c) { return std::fabs(c.speed) < .3f; });
-    }
     // The loop runs north to the dock, so the locomotive has to be the southernmost.
     static bool behind(const Chain &t) {
         const Car *e = engine_of(t);
@@ -492,8 +569,9 @@ private:
             closing = false;
             if (!praised && now != Step::HAUL && fastest <= gentle_speed) {
                 praised = true;
-                earn(pay.gentle);
-                host.say("Gently coupled: $" + std::to_string(pay.gentle));
+                const int64_t gentle = worth(pay.gentle);  // before it is earned: that can bring a higher rank
+                earn(gentle);
+                host.say("Gently coupled: $" + std::to_string(gentle));
             }
         }
         return found;
@@ -535,58 +613,16 @@ private:
         return found;
     }
 
-    // How to get cars to appear: close to the place, but not too close.
-    std::string way_to(const Cut &c, const char *rest) const {
-        const float far = apart(here, c.place.at);
-        const std::string now_at = ": " + std::to_string(int(far + .5f)) + " m now";
-        if (crowded)
-            return on_place ? "Take your locomotive off the track at " + c.where + ". The cars need that room"
-                            : "Move your locomotive about 40 m away from " + c.where + now_at;
-        return far < 200 ? "Stop about 40 m before " + c.where + now_at : "Go to " + c.where + rest;
-    }
-    // The locomotive without cars that is closest to the player.
-    static const Car *lone(const View &v) {
-        const Car *found = nullptr;
-        for (const Chain &t : v.trains)
-            if (t.size() == 1 && t[0].engine && (!found || apart(t[0].at, v.player) < apart(found->at, v.player)))
-                found = &t[0];
-        return found;
-    }
-    // Asks for a cut of cars once the player is close and no train moves there, a few times if need be. True once they stand there.
     bool bring(const View &v, const Cut &c, std::vector<Id> &cut) {
-        if (tries >= most_tries || wait > 0 || apart(v.player, c.place.at) > bring_within)
-            return false;
-        for (const Chain &t : v.trains)
-            if (engine_of(t) && !still(t) && std::any_of(t.begin(), t.end(), [&](const Car &k) { return apart(k.at, c.place.at) < 150; }))
-                return false;
-        const Car *loco = lone(v);
-        if (crowded && loco && apart(loco->at, stood) < 15)
-            return false;
-        crowded = false;
-        cut = host.spawn(c.place, c.kinds[host.pick(c.count)]);
-        wait = 5;
-        if (cut.empty() && loco) {
-            const float far = apart(loco->at, c.place.at);
-            on_place = (loco->at.x - c.place.at.x) * c.place.way_x + (loco->at.y - c.place.at.y) * c.place.way_y < 0;
-            if (far < (on_place ? clear_behind : clear_ahead)) {
-                crowded = true, stood = loco->at;
-                host.log("freight: no cars, and the locomotive stands close by. Waiting for it to move");
-                host.say(on_place ? "There is no room for the cars. Take your locomotive off the track at " + c.where
-                                  : "There is no room for the cars. Move your locomotive about 40 m away from " + c.where);
-                return false;
-            }
-        }
-        ++tries;
-        char line[96];
-        snprintf(line, sizeof line, "freight: try %d on %s, %zu cars", tries, c.where.c_str(), cut.size());
-        host.log(line);
-        return !cut.empty();
+        return bringer.bring(v, c, cut, [&] { return host.spawn(c.place, c.kinds[host.pick(c.count)]); });
     }
     void delivered(const std::vector<Id> &cut) {
-        const int64_t whole = std::count_if(cut.begin(), cut.end(), host.exists), sum = whole * pay.car;
+        const int64_t whole = std::count_if(cut.begin(), cut.end(), host.exists), sum = whole * worth(pay.car);
         earn(sum);
         host.say(std::to_string(whole) + (whole == 1 ? " car" : " cars") + " delivered: $" + std::to_string(sum));
     }
+    // An amount from Pay, as the driver gets it.
+    int64_t worth(int dollars) const { return int64_t(std::floor(dollars * (host.raise ? host.raise() : 1) + .5)); }
     void earn(int64_t sum) {
         earned += sum;
         host.earn(sum);
@@ -613,9 +649,10 @@ private:
     }
     void finish(const char *how) {
         const bool in_time = timing && minutes_left() > 0;
+        const int64_t extra = worth(pay.on_time);
         if (in_time)
-            earn(pay.on_time);
-        host.say(std::string(how) + (in_time ? ". On time: $" + std::to_string(pay.on_time) : "") + ". Freight pay: $" + std::to_string(earned) +
+            earn(extra);
+        host.say(std::string(how) + (in_time ? ". On time: $" + std::to_string(extra) : "") + ". Freight pay: $" + std::to_string(earned) +
                  ", in your wallet when your shift ends");
         end();
     }
@@ -629,7 +666,7 @@ private:
     void go(Step next, bool fresh = true) {
         now = next;
         if (fresh)
-            tries = 0, wait = 0, crowded = false;
+            bringer.reset();
         fastest = 0, closing = praised = false;
         mark();
         char line[64];

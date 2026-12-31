@@ -66,6 +66,22 @@ public:
 
     // From here on far() and way() are about reaching one of these places, from any side. False if none is on known track.
     bool aim(const std::vector<Place> &goals) {
+        const bool any = spread(goals, far_, false);
+        spread(goals, turned_, true);
+        return any;
+    }
+    // The same for a train that may also stop and go back the other way, as when it backs into a siding past a switch.
+    // Each time counts as `turning` metres: the whole train has to be past the switch first.
+    float far_turning(uint32_t back, uint32_t here, Place at) const { return far_in(turned_, back, here, at); }
+    std::vector<Place> way_turning(uint32_t back, uint32_t here, float most = 60000) const { return way_in(turned_, back, here, most, true); }
+    static constexpr float turning = 150;
+    // Metres to go for a train at `at` on its way from one point to the next.
+    float far(uint32_t back, uint32_t here, Place at) const { return far_in(far_, back, here, at); }
+    // The points on the shortest way from there, the first one included.
+    std::vector<Place> way(uint32_t back, uint32_t here, float most = 60000) const { return way_in(far_, back, here, most, false); }
+
+private:
+    bool spread(const std::vector<Place> &goals, std::vector<float> &far_, bool may_turn) const {
         far_.assign(steps.size(), unreachable);
         std::priority_queue<std::pair<float, int>, std::vector<std::pair<float, int>>, std::greater<>> todo;
         for (Place g : goals) {
@@ -87,18 +103,20 @@ public:
             for (int b : before[size_t(s)])
                 if (const float d = now + long_(steps[size_t(b)]); d < far_[size_t(b)])
                     far_[size_t(b)] = d, todo.push({d, b});
+            if (may_turn)
+                if (const int b = back_of(s); b >= 0)
+                    if (const float d = now + long_(steps[size_t(b)]) + turning; d < far_[size_t(b)])
+                        far_[size_t(b)] = d, todo.push({d, b});
         }
         return any;
     }
-    // Metres to go for a train at `at` on its way from one point to the next.
-    float far(uint32_t back, uint32_t here, Place at) const {
+    float far_in(const std::vector<float> &far_, uint32_t back, uint32_t here, Place at) const {
         const int s = find(back, here);
         if (s < 0 || size_t(s) >= far_.size() || far_[size_t(s)] >= unreachable)
             return unreachable;
         return std::max(0.f, far_[size_t(s)] - (long_(steps[size_t(s)]) - apart(at, points[size_t(steps[size_t(s)].to)].at)));
     }
-    // The points on the shortest way from there, the first one included.
-    std::vector<Place> way(uint32_t back, uint32_t here, float most = 60000) const {
+    std::vector<Place> way_in(const std::vector<float> &far_, uint32_t back, uint32_t here, float most, bool may_turn) const {
         std::vector<Place> all;
         int s = find(back, here);
         if (s < 0 || size_t(s) >= far_.size() || far_[size_t(s)] >= unreachable)
@@ -109,6 +127,9 @@ public:
             for (int to : onward[size_t(s)])
                 if (far_[size_t(to)] < far_[size_t(s)] && (best < 0 || far_[size_t(to)] < far_[size_t(best)]))
                     best = to;
+            if (may_turn)
+                if (const int b = back_of(s); b >= 0 && far_[size_t(b)] < far_[size_t(s)] && (best < 0 || far_[size_t(b)] + turning < far_[size_t(best)]))
+                    best = b;
             if (best < 0)
                 break;
             s = best, gone += long_(steps[size_t(s)]);
@@ -116,7 +137,6 @@ public:
         return all;
     }
 
-private:
     struct Point {
         uint32_t id = nowhere;
         Place at{};
@@ -130,7 +150,7 @@ private:
     std::vector<Step> steps;
     std::unordered_map<uint32_t, int> numbers;
     std::vector<std::vector<int>> onward, before;
-    std::vector<float> far_;
+    std::vector<float> far_, turned_;
 
     int number(uint32_t id) {
         const auto [p, fresh] = numbers.try_emplace(id, int(points.size()));
@@ -145,6 +165,12 @@ private:
         for (const auto &[to, s] : points[size_t(p->second)].out)
             if (to == q->second)
                 return s;
+        return -1;
+    }
+    int back_of(int s) const {
+        for (const auto &[to, b] : points[size_t(steps[size_t(s)].to)].out)
+            if (to == steps[size_t(s)].from)
+                return b;
         return -1;
     }
     int one_way(int a, int b) {

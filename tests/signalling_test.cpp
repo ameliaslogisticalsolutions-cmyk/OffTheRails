@@ -157,7 +157,21 @@ static void no_signals() {
     sim.run(400);
     CHECK(it.speed < .1f);
     printf("  closest %.0f m\n", double(sim.closest));
-    CHECK(sim.closest > 45 && sim.closest < 90);
+    CHECK(sim.closest > 130 && sim.closest < 170);
+}
+static void room_behind() {
+    puts("the player stands with the last car just past a signal: the game train does not come up to it");
+    for (const float before : {2700.f, 500.f}) {
+        World w; auto m = w.line(0, 6000, 0);
+        w.bridge(3000), w.bridge(before);
+        Signals s; w.ready(s);
+        Drive me(w, 1, true, 4, 0, m[307], m[308]), it(w, 2, false, 9, 16, m[60], m[61]);
+        Sim sim{w, s, {&me, &it}};
+        sim.run(500);
+        printf("  its nose is at %.0f, closest %.0f m, \"%s\"\n", double(it.nose(w).x), double(sim.closest), advice_line(s.next, true).c_str());
+        CHECK(it.speed < .1f && (before > 2000 ? std::fabs(it.nose(w).x - 2700) < 8 : it.nose(w).x > 2830 && it.nose(w).x < 2890));
+        CHECK(std::fabs(s.next.waiting - (3070 - 51 - 8.5f - it.nose(w).x)) < 15);
+    }
 }
 static void behind_it() {
     puts("the player behind a game train");
@@ -167,10 +181,11 @@ static void behind_it() {
     Drive me(w, 1, true, 5, 15, m[130], m[131]), it(w, 2, false, 9, 0, m[250], m[251]);
     Sim sim{w, s, {&me, &it}};
     sim.run(.4, true);
-    CHECK(s.next.aspect == Aspect::caution && s.next.signal && s.next.why == Why::ahead);
-    CHECK(std::fabs(s.next.away - 190) < 12);
+    CHECK(s.next.aspect == Aspect::clear && s.next.signal && std::fabs(s.next.away - 190) < 12);  // it is a kilometre away
+    while (s.next.aspect == Aspect::clear && sim.time < 100) sim.run(.2, true);
+    CHECK(s.next.aspect == Aspect::stop && s.next.why == Why::ahead && s.next.by == 2 && s.next.other > 470 && s.next.other <= 500);
+    CHECK(s.next.away > 300);  // enough to stop from any speed
     printf("  \"%s\" / \"%s\"\n", signal_line(s.next, true).c_str(), advice_line(s.next, true).c_str());
-    CHECK(signal_line(s.next, true).find("CAUTION") != std::string::npos);
     sim.run(200, true);
     CHECK(s.next.aspect == Aspect::stop && me.speed < .1f && std::fabs(me.nose(w).x - 2200) < 6);
     CHECK(advice_line(s.next, true) == "Train ahead");
@@ -258,7 +273,7 @@ static void merging() {
     w.set[w.entry()] = 1;
     Drive me(w, 1, true, 5, 0, w.loop[20], w.loop[21]);
     w.set[w.entry()] = 0;
-    Drive it(w, 2, false, 9, 16, w.main[260], w.main[261]);
+    Drive it(w, 2, false, 9, 16, w.main[310], w.main[311]);
     Sim sim{w, s, {&it}};
     sim.run(1);  // it was there first
     sim.all.push_back(&me);
@@ -314,8 +329,74 @@ static void bridges() {
     CHECK(s.next.aspect == Aspect::none);  // past the last one
 }
 
+// Double track as the game lays it, 4.1 m apart, with a crossover from one to the other at 3000 to 3040.
+struct DoubleWorld : World {
+    std::vector<uint32_t> ours, other;
+    uint32_t a, b;
+    DoubleWorld() {
+        ours = line(0, 6000, 0), other = line(0, 6000, 4.1f);
+        a = ours[300], b = other[304];
+        const uint32_t p = point(3013, 1.3f), q = point(3027, 2.8f);
+        join(a, p), join(p, q), join(q, b);
+        forks.push_back({a, ours[299], {ours[301], p}});
+        forks.push_back({b, other[305], {other[303], q}});
+        set[a] = set[b] = 0;
+    }
+};
+static void opposite_track() {
+    puts("trains on the opposite track, 4.1 m away, at a crossover that is set straight");
+    struct { const char *what; int from, to; float speed; } cases[] = {{"towards us", 340, 339, 16}, {"standing on the crossover's end", 306, 305, 0}, {"the same way", 285, 286, 10}, {"standing beside us", 281, 282, 0}};
+    for (const auto &c : cases) {
+        DoubleWorld w;
+        for (float x : {1000.f, 2000.f, 2900.f, 4000.f}) w.bridge(x, -4, 8);
+        Signals s; w.ready(s);
+        Drive me(w, 1, true, 5, 15, w.ours[270], w.ours[271]), it(w, 2, false, 9, c.speed, w.other[size_t(c.from)], w.other[size_t(c.to)]);
+        Sim sim{w, s, {&me, &it}};
+        int stops = 0, held = 0;
+        for (int i = 0; i < 200; ++i) sim.run(.2), stops += s.next.aspect != Aspect::clear && s.next.aspect != Aspect::none, held += sim.order(2)->held;
+        printf("  %s: %d times not clear, %d times held\n", c.what, stops, held);
+        CHECK(!stops && !held);
+    }
+    puts("and with the crossover set for it, onto our track");
+    DoubleWorld w;
+    w.bridge(2700, -4, 8);
+    Signals s; w.ready(s);
+    w.set[w.b] = 1, w.set[w.a] = 1;
+    Drive me(w, 1, true, 5, 15, w.ours[230], w.ours[231]), it(w, 2, false, 9, 16, w.other[345], w.other[344]);
+    Sim sim{w, s, {&me, &it}};
+    w.set[w.a] = 0;  // ours is straight, but its track leads onto ours, towards us
+    sim.run(100, true);
+    printf("  we are at %.0f, it is at %.0f, closest %.1f m\n", double(me.nose(w).x), double(it.nose(w).x), double(sim.closest));
+    CHECK(sim.closest > 3.9f && (it.nose(w).x > 3040 || me.nose(w).x < 3000));
+    CHECK(sim.order(2)->held || s.next.aspect == Aspect::stop);
+}
+static void too_near_a_signal() {
+    puts("a train that comes into view with a signal right before us");
+    World w; auto m = w.line(0, 6000, 0);
+    w.bridge(1520);
+    Signals s; w.ready(s);
+    Drive me(w, 1, true, 5, 30, m[148], m[149]), it(w, 2, false, 4, 0, m[202], m[203]);
+    Sim sim{w, s, {&me, &it}};
+    sim.run(.4);
+    printf("  \"%s\", %.0f m\n", signal_line(s.next, true).c_str(), double(s.next.away));
+    CHECK(s.next.aspect == Aspect::stop && !s.next.signal && s.next.away > 350);
+    CHECK(sim.passed == 0);
+}
+static void game_ways() {
+    puts("a switch set to our own track: the game's trains go by the main line, and are not in our way there");
+    LoopWorld w(3000, 3500);
+    w.track.on_other = [&w](uint32_t from, uint32_t here) { return here == w.entry() && from == w.forks[0].stem ? w.main[301] : w.track.on(from, here); };
+    Signals s; w.ready(s);
+    w.set[w.entry()] = 1;
+    std::vector<Train> trains{{1, {{w.loop[15], w.loop[16], 0}}, 0, true, true}, {2, {{w.main[280], w.main[281], 0}}, 10, false, false}};
+    s.step(w.track, trains, .2f);
+    CHECK(!s.orders[0].held || s.next.why != Why::ahead);
+}
+
 int main() {
-    following(), no_signals(), behind_it(), overtaking(10, true), overtaking(30, false), meeting(true), meeting(false), merging(), left_alone(), bridges();
+    opposite_track(), too_near_a_signal(), game_ways();
+
+    following(), no_signals(), room_behind(), behind_it(), overtaking(10, true), overtaking(30, false), meeting(true), meeting(false), merging(), left_alone(), bridges();
     printf("%d failed\n", bad);
     return bad != 0;
 }

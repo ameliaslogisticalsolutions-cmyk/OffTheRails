@@ -1,0 +1,5 @@
+# The launcher needs only this name; everything else stays inside the library.
+{
+    global: pengvin_mod_entry;
+    local: *;
+};

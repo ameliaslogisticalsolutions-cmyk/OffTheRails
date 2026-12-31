@@ -2,8 +2,8 @@
 
 Drive the trains of Leonida! A story mode mod for GTA VI on Linux, for the PengVIn launcher.
 
-Take over a passing train or spawn your own, pick up passengers for pay, uncouple and run around your cars, and explore yards and
-sidings the game's own trains can't reach. You can even put your car or truck on the rails.
+Take a freight job or a timetable in career mode, or spawn any train in sandbox. Pick up passengers for pay, earn driver ranks,
+uncouple and run around your cars, and explore yards and sidings the game's own trains can't reach. You can even put your car or truck on the rails.
 
 Created by **Amelia**. This mod was made with AI assistance.
 
@@ -55,6 +55,7 @@ To build it on Linux you need a C++17 compiler and a copy of PengVIn's source, f
 ## Credits
 
 Created by Amelia, with AI assistance. Uses [VISE](https://github.com/letilav0/VISE) by letilav0, under
-[its own MIT licence](LICENSE-VISE-MIT.txt).
+[its own MIT licence](LICENSE-VISE-MIT.txt). The object placer's list of names comes from
+[Kerosene](https://github.com/ACDevkit/Kerosene), also under an [MIT licence](mod/LICENSE-KEROSENE-MIT.txt).
 
 This is a fan project. It is not made or approved by the makers of the game, and contains none of the game's files.

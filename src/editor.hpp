@@ -463,6 +463,8 @@ bool key(uint8_t vk, bool down, uint8_t modifiers) {
     std::lock_guard<std::mutex> lock(own);
     if (!down)
         return took.erase(vk) > 0;
+    if (world::behind)
+        return false;
     const bool words = naming && ready;
     if (words ? vk >= PENGVIN_VK_F1 && vk <= PENGVIN_VK_F12 : !(listens && enabled && !menu && ready) || (modifiers & PENGVIN_MOD_ALT))
         return false;
@@ -501,6 +503,15 @@ void draw() {
         }
 }
 
+// One file can hold several pieces of track: whether the next one starts here, somewhere else or the other way.
+bool jumps(const std::vector<track_edit::Node> &nodes, size_t i) {
+    const auto step = [&](size_t k) { return std::array<float, 2>{float(nodes[k].at.x - nodes[k - 1].at.x), float(nodes[k].at.y - nodes[k - 1].at.y)}; };
+    const auto d = step(i);
+    if (std::hypot(d[0], d[1]) < 12)
+        return false;
+    const auto turns = [&](std::array<float, 2> o) { return d[0] * o[0] + d[1] * o[1] < .8f * std::hypot(d[0], d[1]) * std::hypot(o[0], o[1]); };
+    return (i > 1 && turns(step(i - 1))) || (i + 1 < nodes.size() && turns(step(i + 1)));
+}
 std::vector<Shown> nodes(Vec3 close_to, float reach) {
     look_at_files();
     std::vector<Shown> all;
@@ -513,7 +524,7 @@ std::vector<Shown> nodes(Vec3 close_to, float reach) {
             const bool picked = enabled && store.selected.count(r);
             if (in)
                 all.push_back({at, picked ? 0xFF9020FF : enabled && aimed == r ? 0x40E0FFFF : 0xE060E0FF, picked ? 1.5f : 1.f,
-                               last && length(at - all.back().at) < 100});
+                               last && length(at - all.back().at) < 100 && !jumps(l.nodes, i)});
             last = in;
         }
     }
